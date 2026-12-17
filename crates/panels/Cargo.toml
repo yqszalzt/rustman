@@ -1,0 +1,11 @@
+[package]
+name = "rustman-panels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+egui.workspace = true
+rustman-core.workspace = true
+rustman-ui-kit.workspace = true

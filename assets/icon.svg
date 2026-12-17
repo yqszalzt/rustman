@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Rustman app icon: an angular "R" whose bowl is a "send" arrowhead, on an orange squircle. -->
+  <!-- Regenerate PNGs: tools/svg2png/target/release/svg2png assets/icon.svg assets 16 32 48 64 128 256 512 -->
+  <defs>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="120" y1="24" x2="392" y2="488">
+      <stop offset="0" stop-color="#FF8E48"/>
+      <stop offset="0.45" stop-color="#FF6C37"/>
+      <stop offset="1" stop-color="#E03A12"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="150" cy="70" r="380">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="256" y1="24" x2="256" y2="488">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="0.35" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="0.7" stop-color="#7A1900" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#7A1900" stop-opacity="0.4"/>
+    </linearGradient>
+    <linearGradient id="mark" gradientUnits="userSpaceOnUse" x1="256" y1="106" x2="256" y2="406">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFEADF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Body: squircle with a 24 px transparent margin. -->
+  <path d="M184 24H328C448 24 488 64 488 184V328C488 448 448 488 328 488H184C64 488 24 448 24 328V184C24 64 64 24 184 24Z" fill="url(#body)"/>
+  <path d="M184 24H328C448 24 488 64 488 184V328C488 448 448 488 328 488H184C64 488 24 448 24 328V184C24 64 64 24 184 24Z" fill="url(#glow)"/>
+  <path d="M184 27H328C445.5 27 485 66.5 485 184V328C485 445.5 445.5 485 328 485H184C66.5 485 27 445.5 27 328V184C27 66.5 66.5 27 184 27Z" fill="none" stroke="url(#rim)" stroke-width="6"/>
+
+  <!-- Mark: soft offset shadow, then the white "R". -->
+  <path d="M182 380V132L346 214L182 296L346 380" transform="translate(0 12)" fill="none" stroke="#7A1900" stroke-opacity="0.26" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M182 380V132L346 214L182 296L346 380" fill="none" stroke="url(#mark)" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

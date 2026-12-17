@@ -1,0 +1,137 @@
+name: Release
+
+# A tag like v0.1.0 builds Rustman for Linux, Windows and macOS and publishes a GitHub release.
+# A manual run (Actions → Release → Run workflow) only builds and keeps the files as artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            targets: ""
+          - name: windows-x86_64
+            os: windows-latest
+            targets: ""
+          - name: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Build and package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev
+          cargo build --release --locked
+          mkdir -p dist/rustman
+          cp target/release/rustman dist/rustman/
+          cp assets/icon-256.png dist/rustman/rustman.png
+          tar -czf dist/rustman-linux-x86_64.tar.gz -C dist rustman
+
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/rustman.exe -DestinationPath dist/rustman-windows-x86_64.zip
+
+      - name: Build and package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+          app=dist/Rustman.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          lipo -create -output "$app/Contents/MacOS/rustman" \
+            target/aarch64-apple-darwin/release/rustman \
+            target/x86_64-apple-darwin/release/rustman
+
+          iconset=dist/rustman.iconset
+          mkdir -p "$iconset"
+          cp assets/icon-16.png "$iconset/icon_16x16.png"
+          cp assets/icon-32.png "$iconset/icon_16x16@2x.png"
+          cp assets/icon-32.png "$iconset/icon_32x32.png"
+          cp assets/icon-64.png "$iconset/icon_32x32@2x.png"
+          cp assets/icon-128.png "$iconset/icon_128x128.png"
+          cp assets/icon-256.png "$iconset/icon_128x128@2x.png"
+          cp assets/icon-256.png "$iconset/icon_256x256.png"
+          cp assets/icon-512.png "$iconset/icon_256x256@2x.png"
+          cp assets/icon-512.png "$iconset/icon_512x512.png"
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/rustman.icns" \
+            || echo "::warning::iconutil failed, the app bundle has no icon file"
+
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Rustman</string>
+            <key>CFBundleDisplayName</key><string>Rustman</string>
+            <key>CFBundleIdentifier</key><string>dev.Rustman.Rustman</string>
+            <key>CFBundleExecutable</key><string>rustman</string>
+            <key>CFBundleIconFile</key><string>rustman</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>LSMinimumSystemVersion</key><string>10.13</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+
+          # Ad-hoc signature: not notarized, but a consistent bundle that Gatekeeper can open
+          # after "Open Anyway".
+          codesign --force --deep --sign - "$app"
+          (cd dist && ditto -c -k --keepParent Rustman.app rustman-macos-universal.zip)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustman-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

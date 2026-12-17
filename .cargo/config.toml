@@ -1,0 +1,5 @@
+[env]
+# The TLS library (aws-lc-sys, via ureq/rustls) needs the NASM assembler on Windows.
+# Use the prebuilt NASM objects it ships instead, so a Windows build needs only MSVC.
+# Other platforms ignore this variable.
+AWS_LC_SYS_PREBUILT_NASM = "1"

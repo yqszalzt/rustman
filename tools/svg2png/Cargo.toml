@@ -1,0 +1,12 @@
+[package]
+name = "svg2png"
+description = "Renders assets/icon.svg into square PNG icons"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone: not a member of the Rustman workspace.
+[workspace]
+
+[dependencies]
+resvg = { version = "0.51", default-features = false }

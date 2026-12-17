@@ -1,0 +1,64 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["tools"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+egui = "0.34"
+eframe = "0.34"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+ureq = { version = "3.6", features = ["brotli"] }
+base64 = "0.23"
+url = "2.5"
+directories = "6"
+rfd = "0.18"
+rustman-core = { path = "crates/core" }
+rustman-ui-kit = { path = "crates/ui-kit" }
+rustman-engine = { path = "crates/engine" }
+rustman-store = { path = "crates/store" }
+rustman-postman = { path = "crates/postman" }
+rustman-sidebar = { path = "crates/sidebar" }
+rustman-editor = { path = "crates/editor" }
+rustman-response = { path = "crates/response" }
+rustman-panels = { path = "crates/panels" }
+
+[package]
+name = "rustman"
+description = "Lightweight native HTTP client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+rustman-core.workspace = true
+rustman-ui-kit.workspace = true
+rustman-engine.workspace = true
+rustman-store.workspace = true
+rustman-postman.workspace = true
+rustman-sidebar.workspace = true
+rustman-editor.workspace = true
+rustman-response.workspace = true
+rustman-panels.workspace = true
+
+[dev-dependencies]
+# Headless screenshots of the UI (src/app/screenshots.rs).
+egui_kittest = { version = "0.34", features = ["wgpu", "snapshot"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

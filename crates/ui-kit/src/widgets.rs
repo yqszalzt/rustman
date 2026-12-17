@@ -1,0 +1,594 @@
+//! Small reusable widgets.
+
+use std::sync::Arc;
+
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::{
+    pos2, vec2, Button, Color32, CornerRadius, FontId, Frame, Galley, Id, Margin, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2, WidgetInfo, WidgetType,
+};
+use rustman_core::Method;
+
+use crate::icons::{paint_icon, Icon};
+use crate::theme::{method_color, mix, muted, pal, readable, ACCENT, DANGER, SUCCESS};
+
+/// Short method label for narrow columns.
+pub fn method_short(m: Method) -> &'static str {
+    match m {
+        Method::Get => "GET",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Patch => "PATCH",
+        Method::Delete => "DEL",
+        Method::Head => "HEAD",
+        Method::Options => "OPT",
+    }
+}
+
+/// Bold monospace method label in its colour.
+pub fn method_badge(ui: &mut Ui, m: Method, short: bool) -> Response {
+    let text = if short { method_short(m) } else { m.as_str() };
+    ui.label(
+        RichText::new(text)
+            .monospace()
+            .strong()
+            .color(readable(ui, method_color(m))),
+    )
+}
+
+/// Single-line text that ends with "…" when it is wider than `max_width`.
+pub fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping {
+        max_width: max_width.max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Splits a trailing " (n)" counter or " •" marker off a tab label.
+fn split_badge(label: &str) -> (&str, &str) {
+    if let Some(head) = label.strip_suffix(" •") {
+        return (head, &label[head.len()..]);
+    }
+    if label.ends_with(')') {
+        if let Some(at) = label.rfind(" (") {
+            return label.split_at(at);
+        }
+    }
+    (label, "")
+}
+
+fn tab_galley(ui: &Ui, label: &str, selected: bool, font: &FontId) -> Arc<Galley> {
+    let p = pal(ui);
+    let (head, badge) = split_badge(label);
+    let head_color = if selected { p.strong } else { p.muted };
+    let badge_color = if badge.contains('•') {
+        ACCENT
+    } else {
+        readable(ui, SUCCESS)
+    };
+    let mut job = LayoutJob::default();
+    job.append(head, 0.0, TextFormat::simple(font.clone(), head_color));
+    if !badge.is_empty() {
+        job.append(badge, 0.0, TextFormat::simple(font.clone(), badge_color));
+    }
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Underlined tab strip. A trailing " (n)" or " •" of a label is drawn as a coloured badge.
+/// Returns true when the selection changed.
+pub fn tab_bar<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, tabs: &[(T, String)]) -> bool {
+    const HEIGHT: f32 = 30.0;
+    let p = pal(ui);
+    let font = TextStyle::Body.resolve(ui.style());
+    let full = ui.max_rect().x_range();
+    let galleys: Vec<Arc<Galley>> = tabs
+        .iter()
+        .map(|(value, label)| tab_galley(ui, label, *current == *value, &font))
+        .collect();
+    let text_width: f32 = galleys.iter().map(|g| g.size().x).sum();
+    let gaps = tabs.len().saturating_sub(1) as f32;
+    let gap = if gaps > 0.0 {
+        ((ui.available_width() - text_width) / gaps).clamp(8.0, 22.0)
+    } else {
+        0.0
+    };
+
+    let mut changed = false;
+    let mut selected_rect = None;
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for ((value, label), galley) in tabs.iter().zip(galleys) {
+            let selected = *current == *value;
+            let size = vec2(galley.size().x, HEIGHT);
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            resp.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::Button,
+                    ui.is_enabled(),
+                    selected,
+                    label.as_str(),
+                )
+            });
+            if ui.is_rect_visible(rect) {
+                let pos = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+                if resp.hovered() && !selected {
+                    ui.painter()
+                        .galley_with_override_text_color(pos, galley, p.text);
+                } else {
+                    ui.painter().galley(pos, galley, p.text);
+                }
+            }
+            if resp.clicked() && !selected {
+                *current = *value;
+                changed = true;
+            }
+            if *current == *value {
+                selected_rect = Some(rect);
+            }
+        }
+    });
+    let y = row.response.rect.bottom();
+    ui.painter().hline(full, y, Stroke::new(1.0, p.border));
+    if let Some(rect) = selected_rect {
+        ui.painter()
+            .hline(rect.x_range(), y - 0.5, Stroke::new(2.0, ACCENT));
+    }
+    ui.add_space(6.0);
+    changed
+}
+
+/// Segmented control: one option of a few is selected. Returns true when the selection changed.
+pub fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, Option<Icon>, &str)],
+) -> bool {
+    const HEIGHT: f32 = 28.0;
+    const INSET: f32 = 2.0;
+    const PAD: f32 = 12.0;
+    const ICON: f32 = 14.0;
+    const ICON_GAP: f32 = 6.0;
+    let p = pal(ui);
+    let dark = ui.visuals().dark_mode;
+    let font = TextStyle::Button.resolve(ui.style());
+
+    let cells: Vec<(Arc<Galley>, f32)> = options
+        .iter()
+        .map(|(_, icon, label)| {
+            let galley = ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                font.clone(),
+                Color32::PLACEHOLDER,
+            );
+            let lead = if icon.is_some() { ICON + ICON_GAP } else { 0.0 };
+            let width = (galley.size().x + lead + 2.0 * PAD).ceil();
+            (galley, width)
+        })
+        .collect();
+    let total: f32 = cells.iter().map(|(_, w)| *w).sum::<f32>() + 2.0 * INSET;
+    let (track, track_resp) = ui.allocate_exact_size(vec2(total, HEIGHT), Sense::hover());
+    let track_fill = if dark { p.input } else { p.hover };
+    ui.painter().rect(
+        track,
+        CornerRadius::same(7),
+        track_fill,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+
+    let mut changed = false;
+    let mut x = track.left() + INSET;
+    for (index, ((value, icon, label), (galley, width))) in options.iter().zip(cells).enumerate() {
+        let rect = Rect::from_min_size(
+            pos2(x, track.top() + INSET),
+            vec2(width, HEIGHT - 2.0 * INSET),
+        );
+        x += width;
+        let resp = ui.interact(rect, track_resp.id.with(index), Sense::click());
+        let selected = *current == *value;
+        resp.widget_info(|| {
+            WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, *label)
+        });
+        if resp.clicked() && !selected {
+            *current = *value;
+            changed = true;
+        }
+        let selected = *current == *value;
+        if selected {
+            let fill = if dark {
+                mix(p.raised, p.text, 0.14)
+            } else {
+                Color32::WHITE
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(5),
+                fill,
+                Stroke::new(1.0, p.border_strong),
+                StrokeKind::Inside,
+            );
+        }
+        let color = if selected {
+            p.strong
+        } else if resp.hovered() {
+            p.text
+        } else {
+            p.muted
+        };
+        let lead = if icon.is_some() { ICON + ICON_GAP } else { 0.0 };
+        let content = galley.size().x + lead;
+        let mut cx = rect.center().x - content / 2.0;
+        if let Some(icon) = icon {
+            let icon_rect =
+                Rect::from_center_size(pos2(cx + ICON / 2.0, rect.center().y), Vec2::splat(ICON));
+            paint_icon(ui.painter(), icon_rect, *icon, color);
+            cx += lead;
+        }
+        let pos = pos2(cx, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(pos, galley, color);
+    }
+    changed
+}
+
+fn filled_button(ui: &mut Ui, text: &str, fill: Color32, min_size: Vec2) -> Response {
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let size = vec2(
+        (galley.size().x + 28.0).max(min_size.x),
+        (galley.size().y + 10.0).max(min_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            mix(fill, Color32::BLACK, 0.14)
+        } else if resp.hovered() {
+            mix(fill, Color32::WHITE, 0.12)
+        } else {
+            fill
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(9),
+                Stroke::new(1.5, mix(fill, Color32::WHITE, 0.45)),
+                StrokeKind::Inside,
+            );
+        }
+        let pos = rect.center() - galley.size() / 2.0;
+        ui.painter().galley(pos, galley, Color32::WHITE);
+    }
+    resp
+}
+
+/// Filled orange button, at least 84x32.
+pub fn accent_button(ui: &mut Ui, text: &str) -> Response {
+    filled_button(ui, text, ACCENT, vec2(84.0, 32.0))
+}
+
+/// Filled orange button that is at least `min_size` large.
+pub fn accent_button_sized(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
+    filled_button(ui, text, ACCENT, min_size)
+}
+
+/// Filled red button for destructive confirmations.
+pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
+    filled_button(ui, text, DANGER, vec2(72.0, 30.0))
+}
+
+/// Small button without a frame until hovered.
+pub fn ghost_button(ui: &mut Ui, text: &str) -> Response {
+    ui.add(Button::new(text).frame_when_inactive(false))
+}
+
+const ICON_TEXT_PAD: f32 = 9.0;
+const ICON_TEXT_ICON: f32 = 14.0;
+const ICON_TEXT_GAP: f32 = 6.0;
+
+/// Width [`icon_text_button`] takes for `text`.
+pub fn icon_text_button_width(ui: &Ui, text: &str) -> f32 {
+    let font = TextStyle::Button.resolve(ui.style());
+    let label = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+        .size()
+        .x;
+    ICON_TEXT_PAD + ICON_TEXT_ICON + ICON_TEXT_GAP + label + ICON_TEXT_PAD
+}
+
+/// Frameless button with an icon in front of its label.
+pub fn icon_text_button(ui: &mut Ui, icon: Icon, text: &str) -> Response {
+    const PAD: f32 = ICON_TEXT_PAD;
+    const ICON: f32 = ICON_TEXT_ICON;
+    const GAP: f32 = ICON_TEXT_GAP;
+    let p = pal(ui);
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let size = vec2(
+        PAD + ICON + GAP + galley.size().x + PAD,
+        ui.spacing().interact_size.y,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
+    if ui.is_rect_visible(rect) {
+        let active = resp.hovered() || resp.has_focus();
+        if active {
+            let fill = if resp.is_pointer_button_down_on() {
+                ui.visuals().widgets.active.weak_bg_fill
+            } else {
+                p.hover
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        }
+        let color = if active { p.strong } else { p.text };
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.left() + PAD + ICON / 2.0, rect.center().y),
+            Vec2::splat(ICON),
+        );
+        paint_icon(ui.painter(), icon_rect, icon, color);
+        let pos = pos2(
+            rect.left() + PAD + ICON + GAP,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, color);
+    }
+    resp
+}
+
+/// Accent-coloured checkbox without a label.
+pub fn checkbox(ui: &mut Ui, value: &mut bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    finish_checkbox(ui, rect, resp, value)
+}
+
+/// [`checkbox`] placed at a fixed rectangle with an explicit id.
+pub fn checkbox_at(ui: &Ui, rect: Rect, id: Id, value: &mut bool) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    finish_checkbox(ui, rect, resp, value)
+}
+
+fn finish_checkbox(ui: &Ui, rect: Rect, mut resp: Response, value: &mut bool) -> Response {
+    if resp.clicked() {
+        *value = !*value;
+        resp.mark_changed();
+    }
+    let checked = *value;
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), checked, ""));
+    if ui.is_rect_visible(rect) {
+        let p = pal(ui);
+        let side = rect.width().min(rect.height()).min(16.0);
+        let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
+        let radius = CornerRadius::same(4);
+        if checked {
+            let fill = if resp.hovered() {
+                mix(ACCENT, Color32::WHITE, 0.12)
+            } else {
+                ACCENT
+            };
+            ui.painter().rect_filled(square, radius, fill);
+            paint_icon(
+                ui.painter(),
+                square.shrink(2.5),
+                Icon::Check,
+                Color32::WHITE,
+            );
+        } else {
+            let stroke = if resp.hovered() || resp.has_focus() {
+                p.muted
+            } else {
+                p.border_strong
+            };
+            ui.painter().rect(
+                square,
+                radius,
+                p.input,
+                Stroke::new(1.0, stroke),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    resp
+}
+
+/// Radio button with an accent dot. The caller changes the selection when it is clicked.
+pub fn radio(ui: &mut Ui, selected: bool, text: &str) -> Response {
+    const CIRCLE: f32 = 16.0;
+    const GAP: f32 = 6.0;
+    let p = pal(ui);
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let size = vec2(CIRCLE + GAP + galley.size().x, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, text)
+    });
+    if ui.is_rect_visible(rect) {
+        let center = pos2(rect.left() + CIRCLE / 2.0, rect.center().y);
+        let active = resp.hovered() || resp.has_focus();
+        let ring = if selected {
+            ACCENT
+        } else if active {
+            p.muted
+        } else {
+            p.border_strong
+        };
+        ui.painter()
+            .circle(center, 7.0, p.input, Stroke::new(1.5, ring));
+        if selected {
+            ui.painter().circle_filled(center, 3.5, ACCENT);
+        }
+        let color = if selected || active { p.strong } else { p.text };
+        let pos = pos2(
+            rect.left() + CIRCLE + GAP,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, color);
+    }
+    resp
+}
+
+/// Rounded label tinted with `color` (status codes, counters).
+pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let p = pal(ui);
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, readable(ui, color));
+    let size = galley.size() + vec2(18.0, 6.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same((rect.height() / 2.0).round().clamp(0.0, 255.0) as u8);
+        ui.painter().rect(
+            rect,
+            radius,
+            mix(p.bg, color, 0.16),
+            Stroke::new(1.0, mix(p.bg, color, 0.40)),
+            StrokeKind::Inside,
+        );
+        let pos = rect.center() - galley.size() / 2.0;
+        ui.painter().galley(pos, galley, p.text);
+    }
+    resp
+}
+
+/// Single-line text field with the roomy padding used across the app.
+pub fn input(text: &mut String) -> TextEdit<'_> {
+    TextEdit::singleline(text).margin(Margin::symmetric(8, 5))
+}
+
+/// Small muted caption above a group of controls.
+pub fn caption(ui: &mut Ui, text: &str) -> Response {
+    ui.label(
+        RichText::new(text)
+            .small()
+            .extra_letter_spacing(0.4)
+            .color(muted(ui)),
+    )
+}
+
+/// Centred icon, title and subtitle for empty screens.
+pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
+    let p = pal(ui);
+    ui.vertical_centered(|ui| {
+        let top = (ui.available_height() * 0.22).clamp(8.0, 120.0);
+        ui.add_space(top);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            ui.painter()
+                .circle(rect.center(), 30.0, p.raised, Stroke::new(1.0, p.border));
+            let glyph = Rect::from_center_size(rect.center(), Vec2::splat(26.0));
+            paint_icon(ui.painter(), glyph, icon, p.muted);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new(title).size(17.0).color(p.strong));
+        ui.label(RichText::new(subtitle).color(p.muted));
+        ui.add_space(8.0);
+    });
+}
+
+/// Rounded bordered frame for grouping controls.
+pub fn card(ui: &Ui) -> Frame {
+    let p = pal(ui);
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+}
+
+/// "512 B", "1.5 KB", "2.3 MB", "1.20 GB".
+pub fn human_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < KB * KB {
+        format!("{:.1} KB", b / KB)
+    } else if b < KB * KB * KB {
+        format!("{:.1} MB", b / (KB * KB))
+    } else {
+        format!("{:.2} GB", b / (KB * KB * KB))
+    }
+}
+
+/// "850 ms", "1.24 s".
+pub fn human_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_durations() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(2_411_725), "2.3 MB");
+        assert_eq!(human_duration(850), "850 ms");
+        assert_eq!(human_duration(1240), "1.24 s");
+        assert_eq!(method_short(Method::Delete), "DEL");
+    }
+
+    #[test]
+    fn tab_badges_are_split_off() {
+        assert_eq!(split_badge("Params (3)"), ("Params", " (3)"));
+        assert_eq!(split_badge("Body •"), ("Body", " •"));
+        assert_eq!(split_badge("Authorization"), ("Authorization", ""));
+        assert_eq!(split_badge("Odd)"), ("Odd)", ""));
+    }
+
+    #[test]
+    fn long_text_is_elided_to_the_width() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::proportional(14.0);
+            let long = "a very long request name ".repeat(8);
+            let galley = elided(ui, &long, font.clone(), Color32::WHITE, 120.0);
+            assert!(galley.size().x <= 120.5);
+            assert_eq!(galley.rows.len(), 1);
+            let short = elided(ui, "short", font, Color32::WHITE, 120.0);
+            assert!(short.size().x < 60.0);
+        });
+    }
+
+    #[test]
+    fn segmented_and_checkbox_keep_values_without_input() {
+        let ctx = egui::Context::default();
+        let mut choice = 1u8;
+        let mut on = true;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let options = [(0u8, Some(Icon::Moon), "Dark"), (1u8, None, "Light")];
+                assert!(!segmented(ui, &mut choice, &options));
+                assert!(!checkbox(ui, &mut on).changed());
+                let _ = pill(ui, "200 OK", SUCCESS);
+                let _ = danger_button(ui, "Delete");
+                let _ = icon_text_button(ui, Icon::Copy, "Copy");
+                let _ = caption(ui, "QUERY PARAMS");
+                assert!(!radio(ui, true, "raw").clicked());
+                let _ = accent_button_sized(ui, "Send", vec2(72.0, 36.0));
+                assert!(icon_text_button_width(ui, "cURL") > 40.0);
+                let mut text = String::from("value");
+                let _ = ui.add(input(&mut text));
+            });
+        }
+        assert_eq!(choice, 1);
+        assert!(on);
+    }
+}
