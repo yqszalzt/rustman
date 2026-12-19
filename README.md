@@ -37,7 +37,8 @@ tar -xzf rustman-linux-x86_64.tar.gz
 ```
 
 Нужен графический стек с Vulkan или OpenGL (обычно уже есть вместе с драйверами
-видеокарты). Ярлык в меню приложений — см. [Linux](#linux) ниже.
+видеокарты). Чтобы в доке и меню приложений была иконка Rustman, установите ярлык —
+см. «Ярлык и иконка в доке» в разделе [Linux](#linux) ниже.
 
 Если готовой сборки для вашей системы нет — соберите из исходников (ниже), это
 несколько команд.
@@ -144,15 +145,17 @@ tar -xzf rustman-linux-x86_64.tar.gz
 4. Установка (необязательно): `cargo install --path .` положит `rustman` в `~/.cargo/bin`,
    после этого приложение запускается командой `rustman`.
 
-   **Ярлык в меню приложений** — установите иконку:
+   **Ярлык и иконка в доке.** На Wayland (по умолчанию в Ubuntu и Fedora) окно не может
+   само передать свою иконку: док и меню берут её из ярлыка `rustman.desktop`. Без ярлыка
+   в доке будет стандартная шестерёнка. Установите иконку (из исходников —
+   `assets/icon-256.png`, из архива релиза — `rustman/rustman.png`):
 
    ```bash
-   mkdir -p ~/.local/share/icons/hicolor/256x256/apps
-   cp assets/icon-256.png ~/.local/share/icons/hicolor/256x256/apps/rustman.png
+   install -Dm644 assets/icon-256.png ~/.local/share/icons/hicolor/256x256/apps/rustman.png
    ```
 
-   и создайте файл `~/.local/share/applications/rustman.desktop` (в `Exec=` — путь
-   к `rustman`, например `/home/<пользователь>/.cargo/bin/rustman`):
+   и создайте файл `~/.local/share/applications/rustman.desktop`. В `Exec=` — полный путь
+   к `rustman`; если в пути есть пробелы, возьмите его в двойные кавычки:
 
    ```ini
    [Desktop Entry]
@@ -162,9 +165,14 @@ tar -xzf rustman-linux-x86_64.tar.gz
    Exec=/home/<пользователь>/.cargo/bin/rustman
    Icon=rustman
    Terminal=false
-   Categories=Development;Network;
+   Categories=Development;
    StartupWMClass=rustman
+   StartupNotify=true
    ```
+
+   Файл должен называться именно `rustman.desktop`: по этому имени система связывает
+   ярлык с окном. Уже открытое окно перезапустите. Rustman появится в меню приложений,
+   оттуда его можно закрепить в доке.
 
 Диалоги открытия и сохранения файлов работают через xdg-desktop-portal (есть в GNOME,
 KDE и большинстве окружений).
