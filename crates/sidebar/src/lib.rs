@@ -2,21 +2,23 @@
 
 use std::collections::HashSet;
 
+use egui::epaint::Shadow;
 use egui::{
-    pos2, vec2, Align, Align2, CornerRadius, CursorIcon, DragAndDrop, FontId, Frame, Id, Key,
-    LayerId, Layout, Margin, Modal, Order, Painter, Popup, Rect, Response, RichText, ScrollArea,
-    Sense, Sides, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
+    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragAndDrop, FontId,
+    Frame, Id, Key, LayerId, Layout, Margin, Modal, Order, Painter, Popup, Rect, Response,
+    RichText, ScrollArea, Sense, Sides, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
 };
 use rustman_core::{Folder, HistoryEntry, Node, NodeId, RequestItem};
 use rustman_ui_kit::{
-    accent_button, danger_button, elided, empty_state, ghost_button, icon, icon_button,
-    method_color, method_short, mix, muted, paint_icon, pal, readable, segmented,
-    small_icon_button, Icon, ACCENT, DANGER,
+    accent_button, danger_button, elided, empty_state, ghost_button, hover_amount, icon,
+    icon_button, method_color, method_short, mix, muted, paint_icon, pal, readable, segmented,
+    semibold_font, small_icon_button, title_text, Icon, ACCENT, DANGER, HEIGHT_MD, HEIGHT_SM,
+    RADIUS_MD, RADIUS_SM,
 };
 
 mod history;
 
-const ROW_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = HEIGHT_SM;
 const INDENT: f32 = 14.0;
 const LEFT_PAD: f32 = 8.0;
 const METHOD_COLUMN: f32 = 40.0;
@@ -43,6 +45,16 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
+    /// Switches between the collection tree and the history list.
+    #[doc(hidden)]
+    pub fn show_history(&mut self, history: bool) {
+        self.mode = if history {
+            Mode::History
+        } else {
+            Mode::Collections
+        };
+    }
+
     pub fn start_rename(&mut self, id: NodeId, current_name: &str) {
         self.renaming = Some((id, current_name.to_owned()));
         self.rename_focus = true;
@@ -179,10 +191,7 @@ pub fn show(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if visible.as_ref().is_some_and(|set| set.is_empty()) {
-                        ui.add_space(10.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("No requests match").color(muted(ui)));
-                        });
+                        no_match(ui);
                     }
                     for col in collections {
                         tree.folder_node(ui, col, 0, RowKind::Collection);
@@ -210,20 +219,26 @@ fn paint_drag_ghost(ui: &Ui, name: &str) {
         Order::Tooltip,
         Id::new("rustman_sidebar_ghost"),
     ));
-    let galley = painter.layout_no_wrap(
-        name.to_owned(),
-        TextStyle::Body.resolve(ui.style()),
-        p.strong,
+    let galley = elided(ui, name, semibold_font(ui, 13.0), p.strong, 240.0);
+    let rect = Rect::from_min_size(pos + vec2(14.0, 14.0), galley.size() + vec2(24.0, 10.0));
+    painter.add(
+        Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(if ui.visuals().dark_mode { 110 } else { 40 }),
+        }
+        .as_shape(rect, CornerRadius::same(RADIUS_MD)),
     );
-    let rect = Rect::from_min_size(pos + vec2(14.0, 14.0), galley.size() + vec2(16.0, 8.0));
     painter.rect(
         rect,
-        CornerRadius::same(6),
-        p.raised,
+        CornerRadius::same(RADIUS_MD),
+        p.window,
         Stroke::new(1.0, ACCENT),
         StrokeKind::Inside,
     );
-    painter.galley(rect.min + vec2(8.0, 4.0), galley, p.strong);
+    painter.circle_filled(rect.left_center() + vec2(9.0, 0.0), 3.0, ACCENT);
+    painter.galley(rect.min + vec2(18.0, 5.0), galley, p.strong);
 }
 
 /// Search box: magnifier, frameless text field and a clear button while there is text.
@@ -239,8 +254,8 @@ fn search_field(ui: &mut Ui, filter: &mut String) {
     Frame::new()
         .fill(p.input)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(8, 1))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::symmetric(9, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -259,6 +274,16 @@ fn search_field(ui: &mut Ui, filter: &mut String) {
                 }
             });
         });
+}
+
+/// Empty result of a search.
+pub(crate) fn no_match(ui: &mut Ui) {
+    empty_state(
+        ui,
+        Icon::Search,
+        "No requests match",
+        "Try a different search",
+    );
 }
 
 /// Ids of every node that matches the filter, or `None` when the filter is blank.
@@ -418,7 +443,12 @@ impl TreeCtx<'_> {
             } else {
                 p.text
             };
-            paint_name(ui, &painter, rect, name_x, &folder.name, name_color);
+            let font = if kind == RowKind::Collection {
+                semibold_font(ui, 13.5)
+            } else {
+                TextStyle::Body.resolve(ui.style())
+            };
+            paint_name(ui, &painter, rect, name_x, &folder.name, name_color, font);
         }
 
         if resp.double_clicked() {
@@ -472,7 +502,12 @@ impl TreeCtx<'_> {
             self.rename_field(ui, name_rect, req.id);
         } else {
             let name_color = if is_active { p.strong } else { p.text };
-            paint_name(ui, &painter, rect, name_x, &req.name, name_color);
+            let font = if is_active {
+                semibold_font(ui, 13.5)
+            } else {
+                TextStyle::Body.resolve(ui.style())
+            };
+            paint_name(ui, &painter, rect, name_x, &req.name, name_color, font);
         }
 
         if resp.clicked() {
@@ -713,7 +748,7 @@ fn resolve_drop(
 /// Insertion line between rows, or an outline around the folder that would take the node.
 fn paint_drop_indicator(ui: &Ui, rect: Rect, zone: Zone, indent: f32) {
     let painter = ui.painter();
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(RADIUS_SM + 1);
     match zone {
         Zone::Into => {
             painter.rect_filled(rect, radius, mix(pal(ui).bg, ACCENT, 0.14));
@@ -733,7 +768,7 @@ fn paint_drop_indicator(ui: &Ui, rect: Rect, zone: Zone, indent: f32) {
 
 fn paint_background(ui: &Ui, painter: &Painter, rect: Rect, resp: &Response, active: bool) {
     let p = pal(ui);
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(RADIUS_SM + 1);
     if active {
         painter.rect_filled(rect, radius, p.selected);
         let bar = Rect::from_min_size(
@@ -741,8 +776,8 @@ fn paint_background(ui: &Ui, painter: &Painter, rect: Rect, resp: &Response, act
             vec2(3.0, rect.height() - 10.0),
         );
         painter.rect_filled(bar, CornerRadius::same(2), ACCENT);
-    } else if resp.hovered() {
-        painter.rect_filled(rect, radius, p.hover);
+    } else {
+        painter.rect_filled(rect, radius, p.hover.gamma_multiply(hover_amount(ui, resp)));
     }
 }
 
@@ -756,11 +791,23 @@ fn paint_guides(ui: &Ui, painter: &Painter, rect: Rect, depth: usize) {
 }
 
 /// Row name, cut with "…" at the right edge of the row.
-fn paint_name(ui: &Ui, painter: &Painter, rect: Rect, x: f32, name: &str, color: egui::Color32) {
-    let font = TextStyle::Body.resolve(ui.style());
+fn paint_name(
+    ui: &Ui,
+    painter: &Painter,
+    rect: Rect,
+    x: f32,
+    name: &str,
+    color: Color32,
+    font: FontId,
+) {
     let galley = elided(ui, name, font, color, rect.right() - RIGHT_PAD - x);
     let pos = pos2(x, rect.center().y - galley.size().y / 2.0);
     painter.galley(pos, galley, color);
+}
+
+/// "Cancel" button with the height of the other modal buttons.
+pub(crate) fn cancel_button(ui: &mut Ui) -> Response {
+    ui.add(Button::new("Cancel").min_size(vec2(72.0, HEIGHT_MD)))
 }
 
 /// A context menu entry; closes the menu when clicked.
@@ -780,20 +827,16 @@ fn delete_modal(ui: &mut Ui, state: &mut SidebarState, actions: &mut Vec<Sidebar
     let mut cancelled = false;
     let modal = Modal::new(Id::new("rustman_sidebar_delete")).show(ui.ctx(), |ui| {
         ui.set_width(340.0);
-        ui.label(
-            RichText::new(format!("Delete “{name}”?"))
-                .strong()
-                .size(16.0),
-        );
+        ui.label(title_text(ui, format!("Delete “{name}”?"), 16.0));
         ui.add_space(2.0);
         ui.label(
             RichText::new("This also deletes everything inside it. This cannot be undone.")
                 .color(muted(ui)),
         );
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             confirmed = danger_button(ui, "Delete").clicked();
-            cancelled = ui.button("Cancel").clicked();
+            cancelled = cancel_button(ui).clicked();
         });
     });
     if confirmed {
@@ -1199,5 +1242,22 @@ mod tests {
             drop_target(&t.cols, t.a, empty_id, Zone::After),
             Some((Some(t.col1), 3))
         );
+    }
+
+    #[test]
+    fn history_mode_can_be_chosen_from_outside() {
+        let ctx = egui::Context::default();
+        let (cols, _) = three_level_tree();
+        let mut state = SidebarState::default();
+        state.show_history(true);
+        assert_eq!(state.mode, Mode::History);
+        let entries = vec![HistoryEntry::default()];
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(show(ui, &cols, &entries, &mut state, None, 0).is_empty());
+            });
+        }
+        state.show_history(false);
+        assert_eq!(state.mode, Mode::Collections);
     }
 }

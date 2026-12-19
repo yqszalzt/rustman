@@ -9,8 +9,19 @@ use egui::{
 };
 use rustman_core::Method;
 
+use crate::fonts::{semibold_font, title_text};
 use crate::icons::{paint_icon, Icon};
-use crate::theme::{method_color, mix, muted, pal, readable, ACCENT, DANGER, SUCCESS};
+use crate::theme::{
+    method_color, mix, muted, pal, readable, ACCENT, DANGER, HEIGHT_MD, HEIGHT_SM, RADIUS_MD,
+    RADIUS_SM, SUCCESS,
+};
+
+/// How hovered (or focused) a widget is, eased over a short time: 0.0 idle, 1.0 hovered.
+pub fn hover_amount(ui: &Ui, response: &Response) -> f32 {
+    let active = response.hovered() || response.has_focus();
+    ui.ctx()
+        .animate_bool_with_time(response.id.with("rustman_hover"), active, 0.12)
+}
 
 /// Short method label for narrow columns.
 pub fn method_short(m: Method) -> &'static str {
@@ -63,6 +74,11 @@ fn split_badge(label: &str) -> (&str, &str) {
 
 fn tab_galley(ui: &Ui, label: &str, selected: bool, font: &FontId) -> Arc<Galley> {
     let p = pal(ui);
+    let font = &if selected {
+        semibold_font(ui, font.size)
+    } else {
+        font.clone()
+    };
     let (head, badge) = split_badge(label);
     let head_color = if selected { p.strong } else { p.muted };
     let badge_color = if badge.contains('•') {
@@ -81,7 +97,7 @@ fn tab_galley(ui: &Ui, label: &str, selected: bool, font: &FontId) -> Arc<Galley
 /// Underlined tab strip. A trailing " (n)" or " •" of a label is drawn as a coloured badge.
 /// Returns true when the selection changed.
 pub fn tab_bar<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, tabs: &[(T, String)]) -> bool {
-    const HEIGHT: f32 = 30.0;
+    const HEIGHT: f32 = 32.0;
     let p = pal(ui);
     let font = TextStyle::Body.resolve(ui.style());
     let full = ui.max_rect().x_range();
@@ -89,7 +105,19 @@ pub fn tab_bar<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, tabs: &[(T, St
         .iter()
         .map(|(value, label)| tab_galley(ui, label, *current == *value, &font))
         .collect();
-    let text_width: f32 = galleys.iter().map(|g| g.size().x).sum();
+    // Every slot is as wide as its selected (semibold) label, so labels do not move when the
+    // selection changes.
+    let slots: Vec<f32> = tabs
+        .iter()
+        .zip(&galleys)
+        .map(|((_, label), galley)| {
+            galley
+                .size()
+                .x
+                .max(tab_galley(ui, label, true, &font).size().x)
+        })
+        .collect();
+    let text_width: f32 = slots.iter().sum();
     let gaps = tabs.len().saturating_sub(1) as f32;
     let gap = if gaps > 0.0 {
         ((ui.available_width() - text_width) / gaps).clamp(8.0, 22.0)
@@ -101,9 +129,9 @@ pub fn tab_bar<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, tabs: &[(T, St
     let mut selected_rect = None;
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        for ((value, label), galley) in tabs.iter().zip(galleys) {
+        for (((value, label), galley), slot) in tabs.iter().zip(galleys).zip(slots) {
             let selected = *current == *value;
-            let size = vec2(galley.size().x, HEIGHT);
+            let size = vec2(slot, HEIGHT);
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
             resp.widget_info(|| {
                 WidgetInfo::selected(
@@ -114,7 +142,10 @@ pub fn tab_bar<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, tabs: &[(T, St
                 )
             });
             if ui.is_rect_visible(rect) {
-                let pos = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+                let pos = pos2(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.center().y - galley.size().y / 2.0,
+                );
                 if resp.hovered() && !selected {
                     ui.painter()
                         .galley_with_override_text_color(pos, galley, p.text);
@@ -147,7 +178,7 @@ pub fn segmented<T: PartialEq + Copy>(
     current: &mut T,
     options: &[(T, Option<Icon>, &str)],
 ) -> bool {
-    const HEIGHT: f32 = 28.0;
+    const HEIGHT: f32 = HEIGHT_SM;
     const INSET: f32 = 2.0;
     const PAD: f32 = 12.0;
     const ICON: f32 = 14.0;
@@ -174,7 +205,7 @@ pub fn segmented<T: PartialEq + Copy>(
     let track_fill = if dark { p.input } else { p.hover };
     ui.painter().rect(
         track,
-        CornerRadius::same(7),
+        CornerRadius::same(RADIUS_MD),
         track_fill,
         Stroke::new(1.0, p.border),
         StrokeKind::Inside,
@@ -235,7 +266,7 @@ pub fn segmented<T: PartialEq + Copy>(
 }
 
 fn filled_button(ui: &mut Ui, text: &str, fill: Color32, min_size: Vec2) -> Response {
-    let font = TextStyle::Button.resolve(ui.style());
+    let font = semibold_font(ui, 13.5);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
@@ -246,18 +277,18 @@ fn filled_button(ui: &mut Ui, text: &str, fill: Color32, min_size: Vec2) -> Resp
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
     if ui.is_rect_visible(rect) {
+        let hover = hover_amount(ui, &resp);
         let fill = if resp.is_pointer_button_down_on() {
             mix(fill, Color32::BLACK, 0.14)
-        } else if resp.hovered() {
-            mix(fill, Color32::WHITE, 0.12)
         } else {
-            fill
+            mix(fill, Color32::WHITE, 0.12 * hover)
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_MD), fill);
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 rect.expand(2.0),
-                CornerRadius::same(9),
+                CornerRadius::same(RADIUS_MD + 2),
                 Stroke::new(1.5, mix(fill, Color32::WHITE, 0.45)),
                 StrokeKind::Inside,
             );
@@ -270,7 +301,7 @@ fn filled_button(ui: &mut Ui, text: &str, fill: Color32, min_size: Vec2) -> Resp
 
 /// Filled orange button, at least 84x32.
 pub fn accent_button(ui: &mut Ui, text: &str) -> Response {
-    filled_button(ui, text, ACCENT, vec2(84.0, 32.0))
+    filled_button(ui, text, ACCENT, vec2(84.0, HEIGHT_MD))
 }
 
 /// Filled orange button that is at least `min_size` large.
@@ -320,16 +351,15 @@ pub fn icon_text_button(ui: &mut Ui, icon: Icon, text: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
     if ui.is_rect_visible(rect) {
-        let active = resp.hovered() || resp.has_focus();
-        if active {
-            let fill = if resp.is_pointer_button_down_on() {
-                ui.visuals().widgets.active.weak_bg_fill
-            } else {
-                p.hover
-            };
-            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-        }
-        let color = if active { p.strong } else { p.text };
+        let hover = hover_amount(ui, &resp);
+        let fill = if resp.is_pointer_button_down_on() {
+            ui.visuals().widgets.active.weak_bg_fill
+        } else {
+            p.hover.gamma_multiply(hover)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_MD - 1), fill);
+        let color = mix(p.text, p.strong, hover);
         let icon_rect = Rect::from_center_size(
             pos2(rect.left() + PAD + ICON / 2.0, rect.center().y),
             Vec2::splat(ICON),
@@ -367,7 +397,7 @@ fn finish_checkbox(ui: &Ui, rect: Rect, mut resp: Response, value: &mut bool) ->
         let p = pal(ui);
         let side = rect.width().min(rect.height()).min(16.0);
         let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
-        let radius = CornerRadius::same(4);
+        let radius = CornerRadius::same(RADIUS_SM - 1);
         if checked {
             let fill = if resp.hovered() {
                 mix(ACCENT, Color32::WHITE, 0.12)
@@ -441,7 +471,7 @@ pub fn radio(ui: &mut Ui, selected: bool, text: &str) -> Response {
 /// Rounded label tinted with `color` (status codes, counters).
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let p = pal(ui);
-    let font = TextStyle::Body.resolve(ui.style());
+    let font = semibold_font(ui, 12.5);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, readable(ui, color));
@@ -471,10 +501,40 @@ pub fn input(text: &mut String) -> TextEdit<'_> {
 pub fn caption(ui: &mut Ui, text: &str) -> Response {
     ui.label(
         RichText::new(text)
-            .small()
-            .extra_letter_spacing(0.4)
+            .font(semibold_font(ui, 11.5))
+            .extra_letter_spacing(0.3)
             .color(muted(ui)),
     )
+}
+
+/// Keyboard key cap ("Ctrl", "K") for shortcut hints.
+pub fn keycap(ui: &mut Ui, text: &str) -> Response {
+    let p = pal(ui);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::monospace(11.5), p.muted);
+    let size = vec2((galley.size().x + 12.0).max(22.0), 20.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            p.raised,
+            Stroke::new(1.0, p.border_strong),
+            StrokeKind::Inside,
+        );
+        let pos = rect.center() - galley.size() / 2.0;
+        ui.painter().galley(pos, galley, p.muted);
+    }
+    resp
+}
+
+/// Thin horizontal separator that takes the full width of `ui`.
+pub fn divider(ui: &mut Ui) {
+    let p = pal(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
 }
 
 /// Centred icon, title and subtitle for empty screens.
@@ -491,7 +551,7 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
             paint_icon(ui.painter(), glyph, icon, p.muted);
         }
         ui.add_space(6.0);
-        ui.label(RichText::new(title).size(17.0).color(p.strong));
+        ui.label(title_text(ui, title, 17.0));
         ui.label(RichText::new(subtitle).color(p.muted));
         ui.add_space(8.0);
     });
@@ -503,8 +563,8 @@ pub fn card(ui: &Ui) -> Frame {
     Frame::new()
         .fill(p.raised)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .corner_radius(CornerRadius::same(RADIUS_MD + 1))
+        .inner_margin(Margin::symmetric(12, 10))
 }
 
 /// "512 B", "1.5 KB", "2.3 MB", "1.20 GB".

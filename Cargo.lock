@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "rustman"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-cookies"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustman-core",
  "url",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2984,14 +2984,14 @@ dependencies = [
 
 [[package]]
 name = "rustman-curl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustman-core",
 ]
 
 [[package]]
 name = "rustman-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
  "rustman-core",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "rustman-cookies",
@@ -3013,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-panels"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
  "rustman-cookies",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-postman"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustman-core",
  "serde_json",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-response"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
  "rustman-cookies",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-sidebar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
  "rustman-core",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "rustman-core",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "rustman-ui-kit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
  "rfd",

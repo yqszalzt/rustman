@@ -169,6 +169,9 @@ pub fn kv_table(
                     );
                 };
                 head(key_x, opts.key_hint);
+                if cols.kind.is_some() {
+                    head(kind_x, "Type");
+                }
                 head(value_x, opts.value_hint);
                 if cols.description.is_some() {
                     head(desc_x, "Description");
@@ -354,14 +357,17 @@ fn kind_label(kind: FieldKind) -> &'static str {
     }
 }
 
-/// Kind cell: a compact combo box switching a row between text and file. The combo box derives
-/// its own id, so the cell rectangle is also registered under `id`. Returns true when the kind
-/// changed.
+/// Kind cell: a combo box switching a row between text and file, frameless until hovered and
+/// as tall as the row. The combo box derives its own id, so the cell rectangle is also
+/// registered under `id`. Returns true when the kind changed.
 fn kind_cell(ui: &mut Ui, rect: Rect, id: Id, kind: &mut FieldKind) -> bool {
     ui.interact(rect, id, Sense::hover());
-    let inner = rect.shrink2(vec2(4.0, 2.0));
+    let inner = rect.shrink2(vec2(4.0, 0.0));
     let mut changed = false;
     ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        widgets.inactive.bg_stroke = Stroke::NONE;
         ComboBox::from_id_salt(id)
             .width(inner.width())
             .selected_text(kind_label(*kind))

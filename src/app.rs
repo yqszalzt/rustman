@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use egui::{
     pos2, vec2, Align2, Color32, ComboBox, CornerRadius, FontId, Frame, Id, Key, Margin, Modifiers,
-    Order, Rect, RichText, ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextStyle,
-    TextureFilter, TextureHandle, TextureOptions, Ui, Vec2,
+    Order, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextureFilter,
+    TextureHandle, TextureOptions, Ui, Vec2,
 };
 use rustman_core::{
     AuthKind, Folder, HistoryEntry, Node, NodeId, PaneLayout, RequestData, RequestItem,
@@ -23,6 +23,13 @@ use rustman_store::{storage, tree};
 use rustman_ui_kit as kit;
 use rustman_ui_kit::Icon;
 
+mod palette;
+mod statusbar;
+mod tabs;
+mod welcome;
+
+#[cfg(test)]
+mod demo;
 #[cfg(test)]
 mod screenshots;
 
@@ -58,6 +65,7 @@ struct TabRuntime {
 struct Toast {
     text: String,
     error: bool,
+    born: Instant,
     until: Instant,
 }
 
@@ -90,6 +98,13 @@ pub struct App {
     sidebar_width: f32,
     /// Zoom (percent) that egui is set to; follows `settings.zoom_percent`.
     applied_zoom: u16,
+    palette: palette::PaletteState,
+    /// The active tab the strip was last scrolled to.
+    strip_active: Option<NodeId>,
+    /// Tab being dragged in the strip.
+    tab_drag: Option<NodeId>,
+    /// Focus the URL field of the active request on the next frame (Cmd+L).
+    focus_url: bool,
 }
 
 impl App {
@@ -132,6 +147,10 @@ impl App {
             logo_loaded: false,
             sidebar_width: SIDEBAR_WIDTH,
             applied_zoom: 100,
+            palette: Default::default(),
+            strip_active: None,
+            tab_drag: None,
+            focus_url: false,
         }
     }
 
@@ -151,6 +170,21 @@ impl App {
                     .inner_margin(Margin::symmetric(12, 7)),
             )
             .show_inside(ui, |ui| self.top_bar(ui));
+
+        egui::Panel::bottom("rustman_status_bar")
+            .exact_size(statusbar::STATUS_BAR_HEIGHT)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(Margin::symmetric(8, 0)),
+            )
+            .show_inside(ui, |ui| {
+                let bar = ui.max_rect();
+                ui.painter()
+                    .hline(bar.x_range(), bar.top() - 0.5, Stroke::new(1.0, p.border));
+                self.status_bar(ui);
+            });
 
         egui::Panel::left("rustman_sidebar")
             .resizable(true)
@@ -198,6 +232,7 @@ impl App {
             self.import_parsed_curl(parsed);
         }
 
+        self.palette_window(&ctx);
         self.show_toasts(&ctx);
         self.autosave(&ctx);
     }
@@ -225,18 +260,71 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         let logo = self.logo.clone();
+        let p = kit::pal(ui);
+        let bar = ui.max_rect();
+        // The search field in the middle opens the command palette; the sides need room first.
+        let pill_width = (bar.width() - 2.0 * 350.0).clamp(0.0, 400.0);
+        if pill_width >= 150.0 {
+            let rect = Rect::from_center_size(bar.center(), vec2(pill_width, kit::HEIGHT_SM));
+            let response = ui.interact(rect, Id::new("rustman_palette_pill"), Sense::click());
+            let hover = kit::hover_amount(ui, &response);
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(kit::RADIUS_MD + 1),
+                p.input,
+                Stroke::new(1.0, kit::mix(p.border_strong, p.muted, hover * 0.6)),
+                StrokeKind::Inside,
+            );
+            kit::paint_icon(
+                ui.painter(),
+                Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(13.0, 13.0)),
+                Icon::Search,
+                p.muted,
+            );
+            ui.painter().text(
+                pos2(rect.left() + 30.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                if pill_width >= 300.0 {
+                    "Search requests and commands"
+                } else {
+                    "Search…"
+                },
+                TextStyle::Body.resolve(ui.style()),
+                p.muted,
+            );
+            let hint = format!("{}K", cmd_key(ui.ctx()));
+            let galley = ui
+                .painter()
+                .layout_no_wrap(hint, FontId::monospace(11.0), p.muted);
+            let chip = Rect::from_center_size(
+                pos2(
+                    rect.right() - 10.0 - galley.size().x / 2.0 - 5.0,
+                    rect.center().y,
+                ),
+                galley.size() + vec2(10.0, 4.0),
+            );
+            ui.painter().rect(
+                chip,
+                CornerRadius::same(kit::RADIUS_SM),
+                p.raised,
+                Stroke::new(1.0, p.border),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .galley(chip.center() - galley.size() / 2.0, galley, p.muted);
+            if response.clicked() {
+                self.open_palette();
+            }
+            response.on_hover_text("Command palette");
+        }
         egui::Sides::new().show(
             ui,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if let Some(logo) = &logo {
-                    paint_logo(ui, logo, 24.0);
+                    paint_logo(ui, logo, 22.0);
                 }
-                ui.label(
-                    RichText::new("Rustman")
-                        .size(16.0)
-                        .color(kit::pal(ui).strong),
-                );
+                ui.label(kit::title_text(ui, "Rustman", 15.0));
             },
             |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -305,106 +393,13 @@ impl App {
         }
     }
 
-    fn tab_strip(&mut self, ui: &mut Ui) {
-        if self.ws.open_tabs.is_empty() {
-            return;
-        }
-        let mut activate = None;
-        let mut close = None;
-        let mut close_others = None;
-        let mut close_all = false;
-        let p = kit::pal(ui);
-
-        egui::Panel::top("rustman_tab_strip")
-            .exact_size(TAB_STRIP_HEIGHT)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(p.chrome))
-            .show_inside(ui, |ui| {
-                let strip = ui.max_rect();
-                ui.painter().hline(
-                    strip.x_range(),
-                    strip.bottom() - 0.5,
-                    Stroke::new(1.0, p.border),
-                );
-                ScrollArea::horizontal()
-                    .id_salt("rustman_tab_strip")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            for &id in &self.ws.open_tabs {
-                                let (lead, name) = match tree::find(&self.ws.collections, id) {
-                                    Some(tree::NodeRef::Request(r)) => {
-                                        (TabLead::Method(r.request.method), r.name.as_str())
-                                    }
-                                    Some(tree::NodeRef::Folder(f)) => {
-                                        let collection =
-                                            self.ws.collections.iter().any(|c| c.id == id);
-                                        (TabLead::Folder { collection }, f.name.as_str())
-                                    }
-                                    None => continue,
-                                };
-                                let active = self.ws.active_tab == Some(id);
-                                let loading =
-                                    self.tabs.get(&id).is_some_and(|t| t.in_flight.is_some());
-                                let (tab, x) = tab_button(ui, lead, name, active, loading);
-                                if tab.clicked() {
-                                    activate = Some(id);
-                                }
-                                if tab.middle_clicked() || x.clicked() {
-                                    close = Some(id);
-                                }
-                                tab.context_menu(|ui| {
-                                    if ui.button("Close").clicked() {
-                                        close = Some(id);
-                                        ui.close();
-                                    }
-                                    if ui.button("Close other tabs").clicked() {
-                                        close_others = Some(id);
-                                        ui.close();
-                                    }
-                                    if ui.button("Close all tabs").clicked() {
-                                        close_all = true;
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        });
-                    });
-            });
-
-        if let Some(id) = activate {
-            self.open_tab(id);
-        }
-        if let Some(id) = close {
-            self.close_tab(id);
-        }
-        if let Some(keep) = close_others {
-            let others: Vec<NodeId> = self
-                .ws
-                .open_tabs
-                .iter()
-                .copied()
-                .filter(|t| *t != keep)
-                .collect();
-            for id in others {
-                self.close_tab(id);
-            }
-            self.open_tab(keep);
-        }
-        if close_all {
-            for id in self.ws.open_tabs.clone() {
-                self.close_tab(id);
-            }
-        }
-    }
-
     fn request_view(&mut self, ui: &mut Ui, id: NodeId) {
         let ctx = ui.ctx().clone();
         let hint = inherit_hint(&self.ws.collections, id);
         let mut editor_out = EditorOutput::default();
         let mut response_out = ResponseOutput::default();
 
+        let focus_url = std::mem::take(&mut self.focus_url);
         let side_by_side = self.ws.settings.layout == PaneLayout::SideBySide;
         let request_margin = Margin {
             left: 14,
@@ -422,7 +417,8 @@ impl App {
                 .size_range(MIN_SIDE_PANE..=max_width)
                 .frame(Frame::new().inner_margin(request_margin))
                 .show_inside(ui, |ui| {
-                    editor_out = editor_pane(ui, &mut self.ws, &mut self.tabs, id, &hint);
+                    editor_out =
+                        editor_pane(ui, &mut self.ws, &mut self.tabs, id, &hint, focus_url);
                 });
         } else {
             let available = ui.available_height();
@@ -434,7 +430,8 @@ impl App {
                 .size_range(160.0..=max_height)
                 .frame(Frame::new().inner_margin(request_margin))
                 .show_inside(ui, |ui| {
-                    editor_out = editor_pane(ui, &mut self.ws, &mut self.tabs, id, &hint);
+                    editor_out =
+                        editor_pane(ui, &mut self.ws, &mut self.tabs, id, &hint, focus_url);
                 });
             split = Some(pane.response.rect);
         }
@@ -498,55 +495,6 @@ impl App {
             });
         if changed {
             self.mark_dirty();
-        }
-    }
-
-    fn welcome(&mut self, ui: &mut Ui) {
-        let p = kit::pal(ui);
-        let logo = self.logo.clone();
-        let mut create = false;
-        let cmd = if ui.ctx().os() == egui::os::OperatingSystem::Mac {
-            "⌘"
-        } else {
-            "Ctrl+"
-        };
-        ui.vertical_centered(|ui| {
-            let top = (ui.available_height() * 0.16).clamp(12.0, 110.0);
-            ui.add_space(top);
-            if let Some(logo) = &logo {
-                paint_logo(ui, logo, 72.0);
-                ui.add_space(8.0);
-            }
-            ui.label(
-                RichText::new("Welcome to Rustman")
-                    .size(22.0)
-                    .color(p.strong),
-            );
-            ui.label(
-                RichText::new("Pick a request in the sidebar or create a new one").color(p.muted),
-            );
-            ui.add_space(14.0);
-            if kit::accent_button(ui, "New request").clicked() {
-                create = true;
-            }
-            ui.add_space(22.0);
-            for (keys, what) in [
-                ("Enter", "Send request"),
-                ("N", "New request"),
-                ("S", "Save now"),
-                ("W", "Close tab"),
-            ] {
-                shortcut_row(ui, &format!("{cmd}{keys}"), what);
-            }
-            ui.add_space(18.0);
-            ui.label(
-                RichText::new(format!("Workspace file: {}", self.path.display()))
-                    .small()
-                    .color(p.muted),
-            );
-        });
-        if create {
-            self.new_request_shortcut();
         }
     }
 
@@ -1072,14 +1020,46 @@ impl App {
     // ---- shortcuts, theme, toasts, saving ------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (send, save, close, new) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::COMMAND, Key::Enter),
-                i.consume_key(Modifiers::COMMAND, Key::S),
-                i.consume_key(Modifiers::COMMAND, Key::W),
-                i.consume_key(Modifiers::COMMAND, Key::N),
-            )
-        });
+        const NUMBERS: [Key; 9] = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ];
+        let (send, save, close, new, palette, focus_url, prev_tab, next_tab, number) = ctx
+            .input_mut(|i| {
+                // Shift+Ctrl+Tab first: a plain Ctrl+Tab pattern would also match it.
+                let prev_tab = i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
+                let next_tab = i.consume_key(Modifiers::CTRL, Key::Tab);
+                let number = NUMBERS
+                    .iter()
+                    .position(|key| i.consume_key(Modifiers::COMMAND, *key))
+                    .map(|index| index + 1);
+                (
+                    i.consume_key(Modifiers::COMMAND, Key::Enter),
+                    i.consume_key(Modifiers::COMMAND, Key::S),
+                    i.consume_key(Modifiers::COMMAND, Key::W),
+                    i.consume_key(Modifiers::COMMAND, Key::N),
+                    i.consume_key(Modifiers::COMMAND, Key::K)
+                        | i.consume_key(Modifiers::COMMAND, Key::P),
+                    i.consume_key(Modifiers::COMMAND, Key::L),
+                    prev_tab,
+                    next_tab,
+                    number,
+                )
+            });
+        if self.palette.open {
+            // The palette is modal: only its own shortcut works while it is open.
+            if palette {
+                self.close_palette(ctx);
+            }
+            return;
+        }
         if send {
             if let Some(id) = self.active_request() {
                 self.send(id, ctx);
@@ -1095,6 +1075,20 @@ impl App {
         }
         if new {
             self.new_request_shortcut();
+        }
+        if palette {
+            self.open_palette();
+        }
+        if focus_url && self.active_request().is_some() {
+            self.focus_url = true;
+        }
+        if prev_tab {
+            self.cycle_tab(-1);
+        } else if next_tab {
+            self.cycle_tab(1);
+        }
+        if let Some(number) = number {
+            self.select_tab_number(number);
         }
     }
 
@@ -1133,10 +1127,12 @@ impl App {
 
     fn push_toast(&mut self, text: String, error: bool) {
         let ttl = if error { TOAST_ERROR } else { TOAST_INFO };
+        let now = Instant::now();
         self.toasts.push(Toast {
             text,
             error,
-            until: Instant::now() + ttl,
+            born: now,
+            until: now + ttl,
         });
         if self.toasts.len() > MAX_TOASTS {
             self.toasts.remove(0);
@@ -1144,13 +1140,19 @@ impl App {
     }
 
     fn show_toasts(&mut self, ctx: &egui::Context) {
+        const FADE_IN: f32 = 0.18;
+        const FADE_OUT: f32 = 0.25;
         let now = Instant::now();
         self.toasts.retain(|t| t.until > now);
         let Some(next) = self.toasts.iter().map(|t| t.until).min() else {
             return;
         };
+        let mut animating = false;
         egui::Area::new(Id::new("rustman_toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+            .anchor(
+                Align2::RIGHT_BOTTOM,
+                [-16.0, -16.0 - statusbar::STATUS_BAR_HEIGHT],
+            )
             .order(Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
@@ -1161,22 +1163,51 @@ impl App {
                     } else {
                         (kit::SUCCESS, Icon::Check)
                     };
-                    Frame::new()
-                        .fill(ui.visuals().window_fill)
-                        .stroke(Stroke::new(1.0, kit::mix(p.border_strong, color, 0.55)))
-                        .corner_radius(CornerRadius::same(8))
-                        .shadow(ui.visuals().popup_shadow)
-                        .inner_margin(Margin::symmetric(12, 9))
-                        .show(ui, |ui| {
-                            ui.set_max_width(420.0);
-                            ui.horizontal(|ui| {
-                                kit::icon(ui, icon, 15.0, color);
-                                ui.label(RichText::new(&toast.text).color(p.text));
+                    let appear = (now.saturating_duration_since(toast.born).as_secs_f32()
+                        / FADE_IN)
+                        .clamp(0.0, 1.0);
+                    let vanish = (toast.until.saturating_duration_since(now).as_secs_f32()
+                        / FADE_OUT)
+                        .clamp(0.0, 1.0);
+                    animating |= appear < 1.0 || vanish < 1.0;
+                    let eased = 1.0 - (1.0 - appear) * (1.0 - appear);
+                    let slide = (1.0 - eased) * 14.0;
+                    ui.add_space(slide);
+                    ui.scope(|ui| {
+                        ui.set_opacity(eased * vanish);
+                        Frame::new()
+                            .fill(p.window)
+                            .stroke(Stroke::new(1.0, kit::mix(p.border_strong, color, 0.45)))
+                            .corner_radius(CornerRadius::same(kit::RADIUS_LG))
+                            .shadow(ui.visuals().popup_shadow)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_max_width(420.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let (badge, _) =
+                                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        badge.center(),
+                                        11.0,
+                                        kit::mix(p.window, color, 0.2),
+                                    );
+                                    kit::paint_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(badge.center(), Vec2::splat(12.0)),
+                                        icon,
+                                        color,
+                                    );
+                                    ui.label(RichText::new(&toast.text).color(p.strong));
+                                });
                             });
-                        });
-                    ui.add_space(6.0);
+                    });
+                    ui.add_space((6.0 - slide).max(0.0));
                 }
             });
+        if animating {
+            ctx.request_repaint();
+        }
         ctx.request_repaint_after(next.saturating_duration_since(now));
     }
 
@@ -1237,6 +1268,15 @@ impl eframe::App for App {
 }
 
 // ---- helpers -----------------------------------------------------------------------------
+
+/// "⌘" on macOS, "Ctrl+" elsewhere: the prefix of shortcut hints.
+fn cmd_key(ctx: &egui::Context) -> &'static str {
+    if ctx.os() == egui::os::OperatingSystem::Mac {
+        "⌘"
+    } else {
+        "Ctrl+"
+    }
+}
 
 /// Unix time in milliseconds (0 if the clock is before 1970).
 fn now_ms() -> i64 {
@@ -1369,8 +1409,14 @@ fn editor_pane(
     tabs: &mut HashMap<NodeId, TabRuntime>,
     id: NodeId,
     hint: &str,
+    focus_url: bool,
 ) -> EditorOutput {
     let rt = tabs.entry(id).or_default();
+    if focus_url {
+        // The editor derives the URL field id from the tab-scoped ui id.
+        let url_id = ui.id().with(id).with("url");
+        ui.memory_mut(|m| m.request_focus(url_id));
+    }
     match tree::find_request_mut(&mut ws.collections, id) {
         // Scope widget ids per request so focus and undo history stay in their tab.
         Some(item) => {
@@ -1405,106 +1451,6 @@ fn response_pane(
     .inner
 }
 
-/// What a tab shows in front of its name.
-#[derive(Clone, Copy)]
-enum TabLead {
-    Method(rustman_core::Method),
-    Folder { collection: bool },
-}
-
-/// One tab of the strip: lead, name and a close button (a spinner while the request runs).
-/// Returns the responses of the tab itself and of its close button.
-fn tab_button(
-    ui: &mut Ui,
-    lead: TabLead,
-    name: &str,
-    active: bool,
-    loading: bool,
-) -> (egui::Response, egui::Response) {
-    const PAD: f32 = 12.0;
-    const GAP: f32 = 7.0;
-    const CLOSE: f32 = 18.0;
-    const FOLDER_ICON: f32 = 14.0;
-    let p = kit::pal(ui);
-    let name_color = if active { p.strong } else { p.muted };
-    let name_galley = ui.painter().layout_no_wrap(
-        short_name(name),
-        TextStyle::Body.resolve(ui.style()),
-        name_color,
-    );
-    let lead_galley = match lead {
-        TabLead::Method(m) => Some(ui.painter().layout_no_wrap(
-            kit::method_short(m).to_owned(),
-            FontId::monospace(10.5),
-            kit::readable(ui, kit::method_color(m)),
-        )),
-        TabLead::Folder { .. } => None,
-    };
-    let lead_width = lead_galley.as_ref().map_or(FOLDER_ICON, |g| g.size().x);
-    let width = PAD + lead_width + GAP + name_galley.size().x + GAP + CLOSE + 8.0;
-    let (rect, tab) = ui.allocate_exact_size(vec2(width, TAB_STRIP_HEIGHT), Sense::click());
-    let close_rect = Rect::from_center_size(
-        pos2(rect.right() - 8.0 - CLOSE / 2.0, rect.center().y),
-        Vec2::splat(CLOSE),
-    );
-    let x = ui.interact(close_rect, tab.id.with("close"), Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        let hovered = tab.hovered() || x.hovered();
-        let painter = ui.painter();
-        if active {
-            painter.rect_filled(rect, CornerRadius::ZERO, p.bg);
-            painter.hline(
-                rect.x_range(),
-                rect.top() + 1.0,
-                Stroke::new(2.0, kit::ACCENT),
-            );
-        } else if hovered {
-            painter.rect_filled(rect.shrink2(vec2(2.0, 5.0)), CornerRadius::same(6), p.hover);
-        }
-        painter.vline(
-            rect.right() - 0.5,
-            rect.y_range().shrink(10.0),
-            Stroke::new(1.0, p.border),
-        );
-        let mid = rect.center().y;
-        let mut cursor = rect.left() + PAD;
-        match (lead, lead_galley) {
-            (_, Some(galley)) => {
-                painter.galley(pos2(cursor, mid - galley.size().y / 2.0), galley, p.text);
-            }
-            (TabLead::Folder { collection }, None) => {
-                let glyph = if collection {
-                    Icon::Collection
-                } else {
-                    Icon::Folder
-                };
-                let glyph_rect = Rect::from_center_size(
-                    pos2(cursor + FOLDER_ICON / 2.0, mid),
-                    Vec2::splat(FOLDER_ICON),
-                );
-                kit::paint_icon(painter, glyph_rect, glyph, name_color);
-            }
-            (TabLead::Method(_), None) => {}
-        }
-        cursor += lead_width + GAP;
-        painter.galley(
-            pos2(cursor, mid - name_galley.size().y / 2.0),
-            name_galley,
-            name_color,
-        );
-        if loading {
-            Spinner::new()
-                .size(12.0)
-                .color(kit::ACCENT)
-                .paint_at(ui, close_rect.shrink(3.0));
-        } else if active || hovered {
-            kit::paint_icon_button(ui, close_rect, &x, Icon::Close, 10.0);
-        }
-    }
-    (tab.on_hover_text(name), x.on_hover_text("Close tab"))
-}
-
 /// Draws the logo texture as a square of `size` points.
 fn paint_logo(ui: &mut Ui, logo: &TextureHandle, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
@@ -1527,40 +1473,6 @@ fn paint_split_grip(ui: &Ui, pane: Rect) {
         color,
         Stroke::new(1.0, p.bg),
         StrokeKind::Outside,
-    );
-}
-
-/// One line of the shortcut list: a keycap and what it does.
-fn shortcut_row(ui: &mut Ui, keys: &str, what: &str) {
-    const KEYS_COLUMN: f32 = 118.0;
-    let p = kit::pal(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(280.0, 28.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(keys.to_owned(), FontId::monospace(12.0), p.text);
-    let cap = Rect::from_min_size(
-        pos2(
-            rect.left() + KEYS_COLUMN - galley.size().x - 16.0,
-            rect.center().y - 11.0,
-        ),
-        vec2(galley.size().x + 16.0, 22.0),
-    );
-    painter.rect(
-        cap,
-        CornerRadius::same(5),
-        p.raised,
-        Stroke::new(1.0, p.border_strong),
-        StrokeKind::Inside,
-    );
-    painter.galley(cap.center() - galley.size() / 2.0, galley, p.text);
-    painter.text(
-        pos2(rect.left() + KEYS_COLUMN + 14.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        what,
-        TextStyle::Body.resolve(ui.style()),
-        p.muted,
     );
 }
 
@@ -2018,5 +1930,192 @@ mod tests {
         let prepared = app.prepare_request(id);
         assert_eq!(app.record_history(id, &prepared), None);
         assert!(app.history.is_empty());
+    }
+
+    fn sample_app_with_tabs(name: &str) -> (App, Vec<NodeId>) {
+        let mut ws = rustman_store::sample::sample_workspace();
+        ws.settings = Settings::default();
+        let mut requests = Vec::new();
+        for id in tree::descendant_ids(&Node::Folder(ws.collections[0].clone())) {
+            if tree::find_request(&ws.collections, id).is_some() {
+                requests.push(id);
+            }
+        }
+        let mut app = App::with_workspace(ws, temp_path(name), Vec::new());
+        for id in &requests {
+            app.open_tab(*id);
+        }
+        (app, requests)
+    }
+
+    fn command_modifiers() -> Modifiers {
+        if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        }
+    }
+
+    fn key_press(key: Key, modifiers: Modifiers) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            modifiers,
+            ..egui::RawInput::default()
+        };
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        input
+    }
+
+    #[test]
+    fn shell_frames_do_not_panic_with_palette_toasts_and_layouts() {
+        let (mut app, requests) = sample_app_with_tabs("shell");
+        let ctx = egui::Context::default();
+        let run = |app: &mut App| {
+            for _ in 0..2 {
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.frame(ui));
+            }
+        };
+        run(&mut app);
+        app.palette.open_now();
+        run(&mut app);
+        app.palette.query = "po".into();
+        run(&mut app);
+        app.palette.query = "zzzzzz".into();
+        run(&mut app);
+        app.palette.open = false;
+        app.ws.settings.layout = PaneLayout::SideBySide;
+        app.ws.settings.dark_mode = false;
+        app.toast_info("Saved");
+        app.toast_error("Something failed");
+        app.focus_url = true;
+        run(&mut app);
+        assert!(!app.focus_url);
+        app.history.push(HistoryEntry {
+            url: "http://example.test/".into(),
+            sent_at_ms: now_ms() - 5_000,
+            ..HistoryEntry::default()
+        });
+        for id in requests {
+            app.close_tab(id);
+        }
+        run(&mut app);
+        assert!(app.ws.open_tabs.is_empty());
+    }
+
+    #[test]
+    fn tab_shortcuts_pick_and_cycle_tabs() {
+        let (mut app, requests) = sample_app_with_tabs("tab-shortcuts");
+        assert!(requests.len() >= 3);
+        app.select_tab_number(2);
+        assert_eq!(app.ws.active_tab, Some(app.ws.open_tabs[1]));
+        app.select_tab_number(9);
+        assert_eq!(app.ws.active_tab, app.ws.open_tabs.last().copied());
+        app.cycle_tab(1);
+        assert_eq!(app.ws.active_tab, app.ws.open_tabs.first().copied());
+        app.cycle_tab(-1);
+        assert_eq!(app.ws.active_tab, app.ws.open_tabs.last().copied());
+        let before = app.ws.active_tab;
+        app.select_tab_number(0);
+        assert_eq!(app.ws.active_tab, before);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_open_the_palette_and_switch_tabs() {
+        let (mut app, _) = sample_app_with_tabs("keys");
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(key_press(Key::K, command_modifiers()), |ui| app.frame(ui));
+        assert!(app.palette.open);
+        let _ = ctx.run_ui(key_press(Key::P, command_modifiers()), |ui| app.frame(ui));
+        assert!(!app.palette.open);
+        let _ = ctx.run_ui(key_press(Key::Num1, command_modifiers()), |ui| {
+            app.frame(ui)
+        });
+        assert_eq!(app.ws.active_tab, app.ws.open_tabs.first().copied());
+        let _ = ctx.run_ui(key_press(Key::L, command_modifiers()), |ui| app.frame(ui));
+        assert!(
+            !app.focus_url,
+            "the URL focus request is consumed by the frame"
+        );
+    }
+
+    #[test]
+    fn shortcuts_are_blocked_while_the_palette_is_open() {
+        let (mut app, _) = sample_app_with_tabs("palette-modal");
+        let ctx = egui::Context::default();
+        let tabs_before = app.ws.open_tabs.clone();
+        let active_before = app.ws.active_tab;
+        let _ = ctx.run_ui(key_press(Key::K, command_modifiers()), |ui| app.frame(ui));
+        assert!(app.palette.open);
+        for key in [Key::W, Key::N, Key::Num1, Key::L] {
+            let _ = ctx.run_ui(key_press(key, command_modifiers()), |ui| app.frame(ui));
+        }
+        assert!(app.palette.open);
+        assert_eq!(app.ws.open_tabs, tabs_before);
+        assert_eq!(app.ws.active_tab, active_before);
+        assert!(!app.focus_url);
+        let _ = ctx.run_ui(key_press(Key::K, command_modifiers()), |ui| app.frame(ui));
+        assert!(!app.palette.open);
+    }
+
+    #[test]
+    fn palette_commands_change_the_app_state() {
+        let (mut app, requests) = sample_app_with_tabs("palette-commands");
+        let ctx = egui::Context::default();
+        let dark = app.ws.settings.dark_mode;
+        app.run_palette_target(
+            palette::Target::Command(palette::Command::ToggleTheme),
+            &ctx,
+        );
+        assert_eq!(app.ws.settings.dark_mode, !dark);
+        app.run_palette_target(
+            palette::Target::Command(palette::Command::ToggleLayout),
+            &ctx,
+        );
+        assert_eq!(app.ws.settings.layout, PaneLayout::SideBySide);
+        app.run_palette_target(
+            palette::Target::Command(palette::Command::ToggleLayout),
+            &ctx,
+        );
+        assert_eq!(app.ws.settings.layout, PaneLayout::Stacked);
+        app.run_palette_target(palette::Target::Command(palette::Command::Cookies), &ctx);
+        assert!(app.cookie_win.open);
+        app.run_palette_target(palette::Target::Command(palette::Command::Settings), &ctx);
+        assert!(app.settings_open);
+        app.run_palette_target(
+            palette::Target::Command(palette::Command::Environments),
+            &ctx,
+        );
+        assert!(app.env_win.open);
+        app.run_palette_target(palette::Target::Command(palette::Command::ImportCurl), &ctx);
+        assert!(app.curl_import.open);
+        app.history.push(HistoryEntry::default());
+        app.run_palette_target(
+            palette::Target::Command(palette::Command::ClearHistory),
+            &ctx,
+        );
+        assert!(app.history.is_empty());
+        assert!(app.history_dirty);
+        let before = app.ws.collections[0].items.len();
+        app.run_palette_target(palette::Target::Command(palette::Command::NewRequest), &ctx);
+        assert!(app.ws.open_tabs.len() > requests.len());
+        assert!(!app.ws.collections.is_empty() && app.ws.collections[0].items.len() >= before);
+        app.run_palette_target(palette::Target::Request(requests[0]), &ctx);
+        assert_eq!(app.ws.active_tab, Some(requests[0]));
+    }
+
+    #[test]
+    fn reordering_tabs_keeps_the_active_tab() {
+        let (mut app, requests) = sample_app_with_tabs("reorder");
+        assert!(requests.len() >= 3);
+        let active = app.ws.active_tab;
+        let first = app.ws.open_tabs[0];
+        assert!(tabs::move_tab(&mut app.ws.open_tabs, 0, 3));
+        assert_eq!(app.ws.open_tabs[2], first);
+        assert_eq!(app.ws.active_tab, active);
     }
 }

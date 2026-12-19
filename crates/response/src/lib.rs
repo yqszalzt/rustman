@@ -1,14 +1,15 @@
 //! Response viewer.
 
 use egui::{
-    CornerRadius, Frame, Grid, Label, Margin, RichText, ScrollArea, Sides, Spinner, Stroke, Ui,
+    pos2, vec2, Align, Color32, CornerRadius, Frame, Grid, Label, Layout, Margin, Rect, RichText,
+    ScrollArea, Spinner, Stroke, Ui, UiBuilder,
 };
 use rustman_cookies::{format_cookie_date, now_secs};
 use rustman_core::{json, Cookie, ResponseData};
 use rustman_ui_kit::{
     code_view, empty_state, human_duration, human_size, icon, icon_text_button, mix, muted, pal,
-    pill, readable, segmented, small_icon_button, status_color, tab_bar, Icon, ACCENT, DANGER,
-    INFO, PURPLE, SUCCESS, WARNING,
+    pill, readable, segmented, semibold_font, small_icon_button, status_color, strong_text,
+    tab_bar, Icon, ACCENT, DANGER, INFO, PURPLE, RADIUS_MD, SUCCESS, WARNING,
 };
 
 /// Most response text shown at once, in bytes.
@@ -39,6 +40,13 @@ pub struct ResponseState {
     tab: Tab,
     raw: bool,
     cache: Option<(u64, BodyText)>,
+}
+
+impl ResponseState {
+    /// Switches the viewer to the Cookies tab.
+    pub fn select_cookies(&mut self) {
+        self.tab = Tab::Cookies;
+    }
 }
 
 /// Actions requested by the viewer this frame.
@@ -119,13 +127,14 @@ pub fn show(
 fn show_loading(ui: &mut Ui) -> ResponseOutput {
     let mut out = ResponseOutput::default();
     ui.vertical_centered(|ui| {
-        let top = (ui.available_height() * 0.22).clamp(8.0, 120.0);
+        let top = (ui.available_height() * 0.2).clamp(8.0, 120.0);
         ui.add_space(top);
         ui.add(Spinner::new().size(28.0).color(ACCENT));
-        ui.add_space(6.0);
-        ui.label(RichText::new("Sending request…").color(muted(ui)));
-        ui.add_space(4.0);
-        if ui.button("Cancel").clicked() {
+        ui.add_space(8.0);
+        ui.label(strong_text(ui, "Sending request…"));
+        ui.label(RichText::new("Waiting for the server to answer").color(muted(ui)));
+        ui.add_space(8.0);
+        if icon_text_button(ui, Icon::Close, "Cancel").clicked() {
             out.cancel = true;
         }
     });
@@ -136,24 +145,178 @@ fn show_error(ui: &mut Ui, message: &str) {
     let p = pal(ui);
     Frame::new()
         .fill(mix(p.bg, DANGER, 0.08))
-        .stroke(Stroke::new(1.0, mix(p.bg, DANGER, 0.55)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 10))
+        .stroke(Stroke::new(1.0, mix(p.bg, DANGER, 0.45)))
+        .corner_radius(CornerRadius::same(RADIUS_MD + 1))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icon(ui, Icon::Warning, 16.0, DANGER);
                 ui.label(
                     RichText::new("Could not send request")
-                        .strong()
+                        .font(semibold_font(ui, 14.0))
                         .color(readable(ui, DANGER)),
                 );
             });
+            ui.add_space(2.0);
             ui.add(Label::new(message).selectable(true));
+            ui.add_space(2.0);
             ui.label(
                 RichText::new("Check the URL, your network and the Settings (timeout, TLS)")
+                    .small()
                     .color(muted(ui)),
             );
         });
+}
+
+/// Height of the tab strip row.
+const TAB_ROW_HEIGHT: f32 = 32.0;
+/// Gap between the tabs and the meta group.
+const META_GAP: f32 = 12.0;
+
+/// Pieces of the meta row after the status pill, in the order they are dropped last to first:
+/// time, size, redirects.
+fn meta_parts(resp: &ResponseData) -> Vec<String> {
+    let mut parts = vec![human_duration(resp.elapsed_ms), human_size(resp.body.len())];
+    if resp.redirects > 0 {
+        parts.push(redirects_text(resp.redirects));
+    }
+    parts
+}
+
+/// Full meta line: "200 OK · 238 ms · 263 B · 1 redirect".
+fn meta_summary(resp: &ResponseData) -> String {
+    let mut all = vec![status_text(resp)];
+    all.extend(meta_parts(resp));
+    all.join(" · ")
+}
+
+fn status_text(resp: &ResponseData) -> String {
+    format!("{} {}", resp.status, resp.status_text)
+        .trim()
+        .to_owned()
+}
+
+/// Width of the text pieces and separators of the meta group.
+fn text_width(ui: &Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// How many of `parts` fit next to the status pill in `budget` points.
+fn parts_that_fit(ui: &Ui, resp: &ResponseData, parts: &[String], budget: f32) -> usize {
+    let spacing = ui.spacing().item_spacing.x;
+    let pill_width = text_width(ui, &status_text(resp)) * 1.05 + 18.0;
+    let mut used = pill_width;
+    let mut fit = 0;
+    for part in parts {
+        used += spacing + text_width(ui, "·") + spacing + text_width(ui, part);
+        if used > budget {
+            break;
+        }
+        fit += 1;
+    }
+    fit
+}
+
+/// Tab strip with the status pill and as much of the meta line as fits next to it. What does
+/// not fit is in the pill's tooltip.
+fn tabs_and_meta(ui: &mut Ui, state: &mut ResponseState, resp: &ResponseData) {
+    let p = pal(ui);
+    let tabs = tab_labels(resp);
+    let parts = meta_parts(resp);
+    let width = ui.available_width();
+    // The tab strip needs its labels plus 8 points between them.
+    let font = semibold_font(ui, 13.5);
+    let labels: f32 = tabs
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap(label.clone(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+        .sum();
+    let tabs_min = labels + 8.0 * (tabs.len() - 1) as f32;
+    let fit = parts_that_fit(ui, resp, &parts, (width - tabs_min - META_GAP).max(0.0));
+    let tabs_width = if fit == parts.len() {
+        // Everything fits: the tabs may spread out to their roomy spacing.
+        (width - META_GAP - meta_width(ui, resp, &parts)).clamp(tabs_min, width)
+    } else {
+        tabs_min.min(width)
+    };
+
+    let origin = ui.cursor().min;
+    let row = Rect::from_min_size(origin, vec2(width, TAB_ROW_HEIGHT));
+    // The strip's baseline spans the whole row; the tab bar draws its own over the tab area.
+    ui.painter()
+        .hline(row.x_range(), row.bottom(), Stroke::new(1.0, p.border));
+
+    let mut tab_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("resp_tabs")
+            .max_rect(Rect::from_min_size(origin, vec2(tabs_width, 200.0))),
+    );
+    tab_bar(&mut tab_ui, &mut state.tab, &tabs);
+    // The tab bar's own trailing space is not part of the row.
+    let bottom = row.bottom();
+
+    let meta_rect = Rect::from_min_max(
+        pos2(origin.x + tabs_width, origin.y),
+        pos2(row.right(), row.bottom()),
+    );
+    let mut meta_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("resp_meta")
+            .max_rect(meta_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    // The right side lays out right-to-left, so the pieces are added in reverse.
+    for (index, part) in parts.iter().enumerate().take(fit).rev() {
+        let label = meta_ui.label(RichText::new(part).color(muted(&meta_ui)));
+        if index == 2 {
+            label.on_hover_text(format!("Final URL: {}", resp.final_url));
+        }
+        if index > 0 {
+            meta_ui.label(RichText::new("·").color(muted(&meta_ui)));
+        }
+    }
+    // A pill that does not fit shows only the status code; one that does not fit at all is
+    // left out, so it never covers the tabs.
+    let full = status_text(resp);
+    let full_width = text_width(ui, &full) * 1.05 + 18.0;
+    let code = resp.status.to_string();
+    let label = if meta_rect.width() >= full_width {
+        Some(full.as_str())
+    } else if meta_rect.width() >= text_width(ui, &code) * 1.05 + 18.0 {
+        Some(code.as_str())
+    } else {
+        None
+    };
+    if let Some(label) = label {
+        let pill_resp = pill(&mut meta_ui, label, status_color(resp.status));
+        if fit < parts.len() || label != full {
+            let mut tip = meta_summary(resp);
+            if resp.redirects > 0 && fit < 3 {
+                tip.push_str(&format!("\nFinal URL: {}", resp.final_url));
+            }
+            pill_resp.on_hover_text(tip);
+        }
+    }
+    ui.advance_cursor_after_rect(Rect::from_min_max(origin, pos2(row.right(), bottom)));
+}
+
+/// Width of the whole meta group when every piece is shown.
+fn meta_width(ui: &Ui, resp: &ResponseData, parts: &[String]) -> f32 {
+    let spacing = ui.spacing().item_spacing.x;
+    let mut width = text_width(ui, &status_text(resp)) * 1.05 + 18.0;
+    for part in parts {
+        width += spacing + text_width(ui, "·") + spacing + text_width(ui, part);
+    }
+    width
 }
 
 fn show_done(
@@ -166,25 +329,7 @@ fn show_done(
         Some((cached, text)) if cached == generation => text,
         _ => body_text(resp),
     };
-    Sides::new().show(
-        ui,
-        |ui| {
-            let tabs = tab_labels(resp);
-            tab_bar(ui, &mut state.tab, &tabs);
-        },
-        |ui| {
-            // The right side lays out right-to-left, so labels are added in reverse.
-            ui.label(RichText::new(human_size(resp.body.len())).color(muted(ui)));
-            ui.label(RichText::new("·").color(muted(ui)));
-            ui.label(RichText::new(human_duration(resp.elapsed_ms)).color(muted(ui)));
-            let status = format!("{} {}", resp.status, resp.status_text);
-            pill(ui, status.trim(), status_color(resp.status));
-            if resp.redirects > 0 {
-                ui.label(RichText::new(redirects_text(resp.redirects)).color(muted(ui)))
-                    .on_hover_text(resp.final_url.as_str());
-            }
-        },
-    );
+    tabs_and_meta(ui, state, resp);
     let out = match state.tab {
         Tab::Body => show_body(ui, &mut state.raw, resp, &text, generation),
         Tab::Headers => {
@@ -239,8 +384,12 @@ fn show_body(
             &format!("{} — use Save… to store it", human_size(resp.body.len())),
         );
     } else if resp.body.is_empty() {
-        ui.add_space(6.0);
-        ui.label(RichText::new("Response has no body").color(muted(ui)));
+        empty_state(
+            ui,
+            Icon::Inbox,
+            "No body",
+            "The server returned an empty response body",
+        );
     } else {
         viewer_frame(ui).show(ui, |ui| {
             ScrollArea::both()
@@ -268,17 +417,25 @@ fn show_headers(ui: &mut Ui, resp: &ResponseData, generation: u64) {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                Grid::new(("resp_headers", generation))
-                    .striped(true)
-                    .num_columns(2)
-                    .spacing([24.0, 8.0])
-                    .min_col_width(120.0)
+                let p = pal(ui);
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(6, 2))
                     .show(ui, |ui| {
-                        for (name, value) in &resp.headers {
-                            ui.add(Label::new(RichText::new(name).strong()).selectable(true));
-                            ui.add(Label::new(value.as_str()).selectable(true).wrap());
-                            ui.end_row();
-                        }
+                        Grid::new(("resp_headers", generation))
+                            .num_columns(2)
+                            .spacing([24.0, 8.0])
+                            .min_col_width(120.0)
+                            .with_row_color(move |row, _| (row % 2 == 1).then_some(p.subtle))
+                            .show(ui, |ui| {
+                                for (name, value) in &resp.headers {
+                                    let name = RichText::new(name)
+                                        .font(semibold_font(ui, 13.5))
+                                        .color(p.strong);
+                                    ui.add(Label::new(name).selectable(true));
+                                    ui.add(Label::new(value.as_str()).selectable(true).wrap());
+                                    ui.end_row();
+                                }
+                            });
                     });
             });
     });
@@ -319,7 +476,7 @@ fn show_cookies(ui: &mut Ui, resp: &ResponseData, generation: u64) -> ResponseOu
         return out;
     }
     let now = now_secs();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if icon_text_button(ui, Icon::Copy, "Copy as Cookie header").clicked() {
             ui.ctx().copy_text(cookie_header(&resp.set_cookies));
         }
@@ -331,44 +488,68 @@ fn show_cookies(ui: &mut Ui, resp: &ResponseData, generation: u64) -> ResponseOu
         ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                Grid::new(("resp_cookies", generation))
-                    .striped(true)
-                    .num_columns(7)
-                    .spacing([20.0, 8.0])
+                let p = pal(ui);
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(6, 2))
                     .show(ui, |ui| {
-                        for cookie in &resp.set_cookies {
-                            ui.add(
-                                Label::new(RichText::new(&cookie.name).strong()).selectable(true),
-                            );
-                            ui.add(
-                                Label::new(shorten(&cookie.value, VALUE_CHARS)).selectable(true),
-                            )
-                            .on_hover_text(cookie.value.as_str());
-                            ui.add(Label::new(domain_text(cookie)).selectable(true));
-                            ui.add(Label::new(cookie.path.as_str()).selectable(true));
-                            ui.add(Label::new(
-                                RichText::new(expires_text(cookie.expires, now)).color(muted(ui)),
-                            ));
-                            ui.horizontal(|ui| {
-                                if cookie.http_only {
-                                    pill(ui, "HttpOnly", INFO);
+                        Grid::new(("resp_cookies", generation))
+                            .num_columns(7)
+                            .spacing([14.0, 8.0])
+                            .min_row_height(26.0)
+                            .with_row_color(move |row, _| {
+                                (row > 0 && row % 2 == 0).then_some(p.subtle)
+                            })
+                            .show(ui, |ui| {
+                                for title in ["Name", "Value", "Domain", "Path", "Expires", "Flags"]
+                                {
+                                    rustman_ui_kit::caption(ui, title);
                                 }
-                                if cookie.secure {
-                                    pill(ui, "Secure", SUCCESS);
-                                }
-                                if !cookie.same_site.is_empty() {
-                                    pill(ui, &cookie.same_site, PURPLE);
+                                ui.label("");
+                                ui.end_row();
+                                for cookie in &resp.set_cookies {
+                                    cookie_row(ui, cookie, now);
+                                    ui.end_row();
                                 }
                             });
-                            if small_icon_button(ui, Icon::Copy, "Copy name=value").clicked() {
-                                ui.ctx().copy_text(pair(cookie));
-                            }
-                            ui.end_row();
-                        }
                     });
             });
     });
     out
+}
+
+/// The seven cells of one cookie row.
+fn cookie_row(ui: &mut Ui, cookie: &Cookie, now: i64) {
+    ui.add(
+        Label::new(strong_text(ui, &cookie.name).font(semibold_font(ui, 13.5))).selectable(true),
+    );
+    ui.add(Label::new(shorten(&cookie.value, VALUE_CHARS)).selectable(true))
+        .on_hover_text(cookie.value.as_str());
+    ui.add(Label::new(domain_text(cookie)).selectable(true));
+    ui.add(Label::new(cookie.path.as_str()).selectable(true));
+    let expired = matches!(cookie.expires, Some(at) if at <= now);
+    let color = if expired {
+        readable(ui, WARNING)
+    } else {
+        muted(ui)
+    };
+    ui.add(Label::new(
+        RichText::new(expires_text(cookie.expires, now)).color(color),
+    ));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if cookie.http_only {
+            pill(ui, "HttpOnly", INFO);
+        }
+        if cookie.secure {
+            pill(ui, "Secure", SUCCESS);
+        }
+        if !cookie.same_site.is_empty() {
+            pill(ui, &cookie.same_site, PURPLE);
+        }
+    });
+    if small_icon_button(ui, Icon::Copy, "Copy name=value").clicked() {
+        ui.ctx().copy_text(pair(cookie));
+    }
 }
 
 /// Cookie value shown in the table is cut after this many characters.
@@ -593,6 +774,60 @@ mod tests {
                     ResponseOutput::default()
                 );
             });
+        }
+    }
+
+    #[test]
+    fn meta_text_lists_time_size_and_redirects() {
+        let resp = ResponseData {
+            elapsed_ms: 238,
+            redirects: 2,
+            ..response(b"{\"a\":1}", None)
+        };
+        assert_eq!(meta_parts(&resp), ["238 ms", "7 B", "2 redirects"]);
+        assert_eq!(meta_summary(&resp), "200 OK · 238 ms · 7 B · 2 redirects");
+        let plain = response(b"", None);
+        assert_eq!(meta_parts(&plain).len(), 2);
+    }
+
+    #[test]
+    fn narrow_and_wide_frames_keep_the_meta_row_inside() {
+        let ctx = egui::Context::default();
+        let resp = ResponseData {
+            elapsed_ms: 1240,
+            redirects: 1,
+            set_cookies: vec![cookie("sid", None)],
+            ..response(b"{\"a\":1}", Some("application/json"))
+        };
+        let slow = ResponseData {
+            status: 429,
+            status_text: "Too Many Requests".into(),
+            ..resp.clone()
+        };
+        for (width, resp) in [300.0, 340.0, 520.0, 1200.0]
+            .into_iter()
+            .flat_map(|w| [(w, &resp), (w, &slow)])
+        {
+            let mut state = ResponseState::default();
+            for tab in [Tab::Body, Tab::Headers, Tab::Cookies] {
+                state.tab = tab;
+                for _ in 0..2 {
+                    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        ui.set_max_width(width);
+                        let before = ui.cursor().min;
+                        assert_eq!(
+                            show(ui, &mut state, ResponseView::Done(resp), 7),
+                            ResponseOutput::default()
+                        );
+                        assert!(
+                            ui.min_rect().width() <= width + 1.0,
+                            "{width} {tab:?} {}",
+                            ui.min_rect().width()
+                        );
+                        assert!(ui.cursor().min.y > before.y);
+                    });
+                }
+            }
         }
     }
 }

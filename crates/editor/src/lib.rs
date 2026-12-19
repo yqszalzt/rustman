@@ -4,23 +4,28 @@ pub mod extract_tab;
 pub mod urlparams;
 
 use egui::{
-    vec2, Button, Color32, ComboBox, CornerRadius, Frame, Key, Margin, RichText, ScrollArea, Sense,
-    Stroke, TextEdit, TextStyle, Ui,
+    vec2, Button, Color32, ComboBox, CornerRadius, Frame, Key, Label, Margin, Rect, RichText,
+    ScrollArea, Sense, Sides, Stroke, TextEdit, TextStyle, Ui, Vec2,
 };
 use extract_tab::{count_active_rules, extract_tab};
 use rustman_core::{json, AuthKind, Body, BodyKind, Extraction, Method, RawLang, RequestItem};
 use rustman_curl::{looks_like_curl, parse_curl};
 use rustman_ui_kit::{
-    accent_button_sized, auth_editor, caption, code_editor, count_active, file_label, ghost_button,
-    human_size, icon_button, icon_text_button, icon_text_button_width, kv_table, method_color,
-    muted, pal, pick_file, radio, readable, tab_bar, Icon, KvOptions, ACCENT, DANGER,
+    accent_button_sized, auth_editor, caption, card, code_editor, count_active, file_label,
+    ghost_button, human_size, icon_button, icon_text_button, icon_text_button_width, kv_table,
+    method_color, mix, muted, paint_icon, pal, pick_file, readable, segmented, semibold_font,
+    strong_text, tab_bar, Icon, KvOptions, ACCENT, DANGER, RADIUS_MD,
 };
 use urlparams::{params_from_url, url_with_params};
 
 /// Height of the URL bar and its buttons.
 const URL_BAR_HEIGHT: f32 = 36.0;
+/// Size of the heading with the request name.
+const NAME_SIZE: f32 = 19.0;
 /// Below this editor width the URL bar switches to its compact buttons.
 const COMPACT_WIDTH: f32 = 520.0;
+/// Below this editor width the Authorization tab is labelled "Auth".
+const NARROW_TABS_WIDTH: f32 = 400.0;
 
 /// Tabs of the request editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -65,7 +70,7 @@ pub fn show(
         .add(
             TextEdit::singleline(&mut item.name)
                 .frame(Frame::NONE)
-                .font(TextStyle::Heading)
+                .font(semibold_font(ui, NAME_SIZE))
                 .text_color(pal(ui).strong)
                 .desired_width(f32::INFINITY),
         )
@@ -80,7 +85,7 @@ pub fn show(
             RequestTab::Params,
             with_count("Params", count_active(&item.request.params)),
         ),
-        (RequestTab::Auth, "Authorization".to_owned()),
+        (RequestTab::Auth, auth_label(ui.available_width())),
         (
             RequestTab::Headers,
             with_count("Headers", count_active(&item.request.headers)),
@@ -287,6 +292,15 @@ pub fn apply_curl(item: &mut RequestItem, text: &str) -> Result<Vec<String>, Str
     Ok(parsed.warnings)
 }
 
+/// "Authorization" does not fit the tab strip of a narrow pane.
+fn auth_label(width: f32) -> String {
+    if width < NARROW_TABS_WIDTH {
+        "Auth".to_owned()
+    } else {
+        "Authorization".to_owned()
+    }
+}
+
 fn with_count(label: &str, count: usize) -> String {
     if count > 0 {
         format!("{label} ({count})")
@@ -320,13 +334,13 @@ fn params_tab(ui: &mut Ui, item: &mut RequestItem) -> bool {
     changed
 }
 
-/// Rows the raw body editor needs to fill a pane `pane_height` points tall.
-fn raw_editor_rows(ui: &Ui, pane_height: f32) -> usize {
-    // Kind selector, language row, their spacing and the editor's own padding.
-    const ABOVE_EDITOR: f32 = 92.0;
+/// Rows the raw body editor needs to fill `height` points.
+fn raw_editor_rows(ui: &Ui, height: f32) -> usize {
+    // The editor's own vertical padding and border.
+    const EDITOR_PADDING: f32 = 18.0;
     let font = TextStyle::Monospace.resolve(ui.style());
     let row_height = ui.fonts_mut(|f| f.row_height(&font)).max(1.0);
-    let rows = ((pane_height - ABOVE_EDITOR) / row_height).floor();
+    let rows = ((height - EDITOR_PADDING) / row_height).floor();
     if rows.is_finite() {
         rows.clamp(4.0, 400.0) as usize
     } else {
@@ -334,21 +348,54 @@ fn raw_editor_rows(ui: &Ui, pane_height: f32) -> usize {
     }
 }
 
+/// Width [`segmented`] takes for `labels`.
+fn segmented_width(ui: &Ui, labels: &[&str]) -> f32 {
+    let font = TextStyle::Button.resolve(ui.style());
+    labels
+        .iter()
+        .map(|label| {
+            let text = ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                font.clone(),
+                Color32::PLACEHOLDER,
+            );
+            (text.size().x + 24.0).ceil()
+        })
+        .sum::<f32>()
+        + 4.0
+}
+
+/// Body kind selector: a segmented control, or a combo box when the pane is too narrow for it.
+fn body_kind_selector(ui: &mut Ui, kind: &mut BodyKind) -> bool {
+    let before = *kind;
+    let labels: Vec<&str> = BodyKind::ALL.iter().map(|k| k.label()).collect();
+    if segmented_width(ui, &labels) <= ui.available_width() {
+        let options: Vec<(BodyKind, Option<Icon>, &str)> = BodyKind::ALL
+            .iter()
+            .map(|k| (*k, None, k.label()))
+            .collect();
+        segmented(ui, kind, &options);
+    } else {
+        ComboBox::from_id_salt("body_kind")
+            .width(180.0)
+            .selected_text(kind.label())
+            .show_ui(ui, |ui| {
+                for option in BodyKind::ALL {
+                    ui.selectable_value(kind, option, option.label());
+                }
+            });
+    }
+    *kind != before
+}
+
 fn body_tab(ui: &mut Ui, body: &mut Body, pane_height: f32) -> bool {
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        for kind in BodyKind::ALL {
-            if radio(ui, body.kind == kind, kind.label()).clicked() && body.kind != kind {
-                body.kind = kind;
-                changed = true;
-            }
-        }
-    });
-    ui.add_space(2.0);
+    let top = ui.cursor().top();
+    let mut changed = body_kind_selector(ui, &mut body.kind);
+    ui.add_space(4.0);
 
     match body.kind {
         BodyKind::None => {
+            ui.add_space(2.0);
             ui.label(RichText::new("This request does not have a body").color(muted(ui)));
         }
         BodyKind::Raw => {
@@ -371,7 +418,8 @@ fn body_tab(ui: &mut Ui, body: &mut Body, pane_height: f32) -> bool {
                 }
             });
             let is_json = body.raw_lang == RawLang::Json;
-            let rows = raw_editor_rows(ui, pane_height);
+            let above = ui.cursor().top() - top;
+            let rows = raw_editor_rows(ui, pane_height - above);
             changed |= code_editor(ui, "raw_body", &mut body.raw, is_json, rows);
         }
         BodyKind::FormData => {
@@ -396,49 +444,107 @@ fn body_tab(ui: &mut Ui, body: &mut Body, pane_height: f32) -> bool {
     changed
 }
 
-/// File chooser of the binary body: file name, "Select file", clear button and file size.
+/// What is known about the file of a binary body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileState {
+    Empty,
+    /// The path has variables that are only known at send time.
+    Variable,
+    Found(usize),
+    Missing,
+}
+
+fn file_state(path: &str) -> FileState {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return FileState::Empty;
+    }
+    if trimmed.contains("{{") {
+        return FileState::Variable;
+    }
+    match std::fs::metadata(trimmed) {
+        Ok(meta) if meta.is_file() => {
+            FileState::Found(usize::try_from(meta.len()).unwrap_or(usize::MAX))
+        }
+        _ => FileState::Missing,
+    }
+}
+
+/// File chooser of the binary body: a card with the file name and size, "Select file" and a
+/// clear button.
 fn binary_picker(ui: &mut Ui, path: &mut String) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let mut shown = file_label(path);
-        let button_width = icon_text_button_width(ui, "Select file") + 28.0;
-        let width = (ui.available_width() - button_width - 8.0).clamp(120.0, 420.0);
-        let field = ui.add_sized(
-            [width, URL_BAR_HEIGHT - 6.0],
-            TextEdit::singleline(&mut shown)
-                .interactive(false)
-                .hint_text("No file selected")
-                .margin(Margin::symmetric(8, 5)),
+    let p = pal(ui);
+    let state = file_state(path);
+    let name = file_label(path);
+    let full_path = path.clone();
+    card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let (tile, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                let tint = if state == FileState::Missing {
+                    DANGER
+                } else {
+                    ACCENT
+                };
+                ui.painter().rect(
+                    tile,
+                    CornerRadius::same(RADIUS_MD),
+                    mix(p.bg, tint, 0.12),
+                    Stroke::new(1.0, mix(p.bg, tint, 0.35)),
+                    egui::StrokeKind::Inside,
+                );
+                let glyph = Rect::from_center_size(tile.center(), Vec2::splat(20.0));
+                paint_icon(ui.painter(), glyph, Icon::File, tint);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.vertical(|ui| {
+                        if state == FileState::Empty {
+                            ui.add(Label::new(strong_text(ui, "No file selected")).truncate());
+                            ui.add(
+                                Label::new(
+                                    RichText::new("The file is sent as the raw request body")
+                                        .small()
+                                        .color(muted(ui)),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            ui.add(Label::new(strong_text(ui, name)).truncate())
+                                .on_hover_text(full_path.as_str());
+                            let (text, color) = match state {
+                                FileState::Found(size) => (human_size(size), muted(ui)),
+                                FileState::Variable => (
+                                    "Path with variables, resolved when the request is sent"
+                                        .to_owned(),
+                                    muted(ui),
+                                ),
+                                _ => ("File not found".to_owned(), DANGER),
+                            };
+                            ui.add(Label::new(RichText::new(text).small().color(color)).truncate());
+                        }
+                    });
+                });
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if state != FileState::Empty && icon_button(ui, Icon::Close, "Clear file").clicked()
+                {
+                    path.clear();
+                    changed = true;
+                }
+                if icon_text_button(ui, Icon::Upload, "Select file").clicked() {
+                    if let Some(picked) = pick_file("Select file") {
+                        *path = picked;
+                        changed = true;
+                    }
+                }
+            },
         );
-        if !path.is_empty() {
-            field.on_hover_text(path.as_str());
-        }
-        if icon_text_button(ui, Icon::Upload, "Select file").clicked() {
-            if let Some(picked) = pick_file("Select file") {
-                *path = picked;
-                changed = true;
-            }
-        }
-        if !path.is_empty() && icon_button(ui, Icon::Close, "Clear file").clicked() {
-            path.clear();
-            changed = true;
-        }
     });
-    let trimmed = path.trim();
-    // Paths with variables are only known at send time.
-    if !trimmed.is_empty() && !trimmed.contains("{{") {
-        ui.add_space(4.0);
-        match std::fs::metadata(trimmed) {
-            Ok(meta) if meta.is_file() => {
-                let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-                ui.label(RichText::new(human_size(size)).small().color(muted(ui)));
-            }
-            _ => {
-                ui.label(RichText::new("File not found").small().color(DANGER));
-            }
-        }
-    }
     changed
 }
 
@@ -534,6 +640,41 @@ mod tests {
         run_frames(&mut item, &mut state);
         assert_eq!(item.request.body.form_data.len(), 2);
         assert_eq!(item.request.extract.len(), 1);
+    }
+
+    #[test]
+    fn file_state_tells_empty_variable_found_and_missing_paths() {
+        let file = std::env::temp_dir().join("rustman-editor-file-state.bin");
+        std::fs::write(&file, b"abcd").expect("write temp file");
+        assert_eq!(file_state(""), FileState::Empty);
+        assert_eq!(file_state("  "), FileState::Empty);
+        assert_eq!(file_state("{{dir}}/a.json"), FileState::Variable);
+        assert_eq!(file_state(&file.to_string_lossy()), FileState::Found(4));
+        assert_eq!(
+            file_state(&std::env::temp_dir().to_string_lossy()),
+            FileState::Missing
+        );
+        assert_eq!(file_state("/definitely/not/here.bin"), FileState::Missing);
+        std::fs::remove_file(&file).expect("remove temp file");
+    }
+
+    #[test]
+    fn body_kind_selector_keeps_the_kind_without_input() {
+        let ctx = egui::Context::default();
+        for width in [200.0, 1200.0] {
+            let mut kind = BodyKind::Raw;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_max_width(width);
+                assert!(!body_kind_selector(ui, &mut kind));
+            });
+            assert_eq!(kind, BodyKind::Raw);
+        }
+    }
+
+    #[test]
+    fn auth_tab_is_shortened_in_narrow_panes() {
+        assert_eq!(auth_label(338.0), "Auth");
+        assert_eq!(auth_label(900.0), "Authorization");
     }
 
     #[test]

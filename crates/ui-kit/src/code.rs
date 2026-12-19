@@ -21,21 +21,21 @@ struct Palette {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            key: Color32::from_rgb(0x9C, 0xDC, 0xFE),
-            string: Color32::from_rgb(0xCE, 0x91, 0x78),
-            number: Color32::from_rgb(0xB5, 0xCE, 0xA8),
-            keyword: Color32::from_rgb(0x56, 0x9C, 0xD6),
-            punct: Color32::from_gray(0xB0),
-            plain: Color32::from_gray(0xD4),
+            key: Color32::from_rgb(0x7A, 0xB8, 0xFF),
+            string: Color32::from_rgb(0xA8, 0xD8, 0x8A),
+            number: Color32::from_rgb(0xF2, 0xB6, 0x6B),
+            keyword: Color32::from_rgb(0xD7, 0x9B, 0xF2),
+            punct: Color32::from_rgb(0x7C, 0x84, 0x93),
+            plain: Color32::from_rgb(0xCB, 0xCF, 0xD6),
         }
     } else {
         Palette {
-            key: Color32::from_rgb(0x04, 0x51, 0xA5),
-            string: Color32::from_rgb(0xA3, 0x15, 0x15),
-            number: Color32::from_rgb(0x09, 0x86, 0x58),
-            keyword: Color32::from_rgb(0x00, 0x00, 0xFF),
-            punct: Color32::from_gray(0x55),
-            plain: Color32::from_gray(0x20),
+            key: Color32::from_rgb(0x1D, 0x5F, 0xD1),
+            string: Color32::from_rgb(0x2A, 0x7A, 0x3B),
+            number: Color32::from_rgb(0xB5, 0x56, 0x0C),
+            keyword: Color32::from_rgb(0x8A, 0x3F, 0xD1),
+            punct: Color32::from_rgb(0x6B, 0x72, 0x80),
+            plain: Color32::from_rgb(0x2F, 0x34, 0x3B),
         }
     }
 }

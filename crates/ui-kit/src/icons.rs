@@ -329,10 +329,16 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line(&[(12.0, 7.0), (12.0, 12.0), (15.8, 14.4)]);
         }
         Icon::Cookie => {
-            pen.circle(12.0, 12.0, 9.0);
-            pen.dot(8.5, 9.0, 1.1);
-            pen.dot(14.5, 14.5, 1.1);
-            pen.dot(9.0, 15.5, 0.9);
+            // A round cookie with a bite out of the upper right corner, and chocolate chips.
+            let mut outline = arc(12.0, 12.0, 9.0, 9.0, -18.5, 288.5, 40);
+            // The bite starts and ends where the outline is, so its end points are left out.
+            let bite = arc(18.5, 5.5, 4.2, 4.2, 209.1, 61.0, 12);
+            outline.extend(&bite[1..bite.len() - 1]);
+            pen.closed(&outline);
+            pen.dot(8.0, 9.2, 1.25);
+            pen.dot(9.6, 15.6, 1.25);
+            pen.dot(15.2, 15.0, 1.1);
+            pen.dot(12.6, 10.8, 0.9);
         }
         Icon::File => {
             pen.closed(&[
@@ -447,16 +453,14 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: Icon, g
         return;
     }
     let p = pal(ui);
-    let active = response.hovered() || response.has_focus();
-    if active {
-        let fill = if response.is_pointer_button_down_on() {
-            ui.visuals().widgets.active.weak_bg_fill
-        } else {
-            p.hover
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    }
-    let color = if active { p.strong } else { p.muted };
+    let hover = crate::widgets::hover_amount(ui, response);
+    let fill = if response.is_pointer_button_down_on() {
+        ui.visuals().widgets.active.weak_bg_fill
+    } else {
+        p.hover.gamma_multiply(hover)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    let color = crate::theme::mix(p.muted, p.strong, hover);
     let glyph_rect = Rect::from_center_size(rect.center(), Vec2::splat(glyph));
     paint_icon(ui.painter(), glyph_rect, icon, color);
 }

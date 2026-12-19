@@ -1,5 +1,6 @@
 //! Folder settings, environments, settings, cookie manager and cURL import windows.
 
+mod common;
 pub mod cookies;
 
 use egui::{
@@ -9,10 +10,13 @@ use egui::{
 use rustman_core::{new_id, Environment, Folder, NodeId, PaneLayout, Settings};
 use rustman_curl::{parse_curl, ParsedCurl};
 use rustman_ui_kit::{
-    accent_button, auth_editor, caption, checkbox, danger_button, empty_state, ghost_button, icon,
-    input, kv_table, muted, pal, pill, readable, segmented, tab_bar, Icon, KvOptions, DANGER,
-    SUCCESS, WARNING,
+    accent_button, accent_button_sized, auth_editor, caption, checkbox, danger_button, divider,
+    empty_state, ghost_button, icon, input, kv_table, mix, muted, pal, pill, readable, segmented,
+    semibold_font, tab_bar, Icon, KvOptions, DANGER, HEIGHT_MD, HEIGHT_SM, RADIUS_MD, SUCCESS,
+    WARNING,
 };
+
+use common::{cancel_button, check_row, list_row, modal_title, Trailing};
 
 pub use cookies::{cookies_window, parse_expires_input, CookieWindowState};
 
@@ -49,7 +53,7 @@ pub fn folder_editor(
         .add(
             TextEdit::singleline(&mut folder.name)
                 .id_salt(("rustman_folder_name", folder.id))
-                .font(TextStyle::Heading)
+                .font(semibold_font(ui, 19.0))
                 .text_color(pal(ui).strong)
                 .frame(Frame::NONE)
                 .desired_width(ui.available_width()),
@@ -154,7 +158,8 @@ pub fn environments_window(
                     bottom: 0,
                 }))
                 .show_inside(ui, |ui| {
-                    if accent_button(ui, "+ New").clicked() {
+                    let new_size = vec2(ui.available_width(), HEIGHT_MD);
+                    if accent_button_sized(ui, "+ New environment", new_size).clicked() {
                         action = Some(EnvAction::New);
                     }
                     ui.add_space(6.0);
@@ -163,14 +168,20 @@ pub fn environments_window(
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 for env in envs.iter() {
                                     let id = env.id;
-                                    let response = ui
-                                        .selectable_label(state.selected == Some(id), &env.name);
-                                    if *active == Some(id) {
-                                        let dot = response.rect.right_center() - vec2(12.0, 0.0);
-                                        ui.painter().circle_filled(dot, 3.5, SUCCESS);
-                                    }
+                                    let trailing = if *active == Some(id) {
+                                        Trailing::Dot(SUCCESS)
+                                    } else {
+                                        Trailing::None
+                                    };
+                                    let response = list_row(
+                                        ui,
+                                        state.selected == Some(id),
+                                        &env.name,
+                                        &trailing,
+                                    );
                                     if response.clicked() {
                                         action = Some(EnvAction::Select(id));
                                     }
@@ -305,15 +316,18 @@ pub fn environments_window(
             Some(name) => {
                 let answer = Modal::new(Id::new("rustman_env_delete")).show(ctx, |ui| {
                     ui.set_width(320.0);
+                    modal_title(ui, &format!("Delete environment “{name}”?"));
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new(format!("Delete environment “{name}”?"))
-                            .strong()
-                            .size(16.0),
+                        RichText::new(
+                            "Requests that use its variables will no longer resolve them.",
+                        )
+                        .color(muted(ui)),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let delete = danger_button(ui, "Delete").clicked();
-                        let cancel = ui.button("Cancel").clicked();
+                        let cancel = cancel_button(ui).clicked();
                         (cancel, delete)
                     })
                     .inner
@@ -334,98 +348,113 @@ pub fn environments_window(
     changed
 }
 
+const SETTINGS_LABEL_WIDTH: f32 = 150.0;
+
+/// A settings section: a small caption above a two-column grid.
+fn settings_section(ui: &mut egui::Ui, title: &str, first: bool, rows: impl FnOnce(&mut egui::Ui)) {
+    if !first {
+        ui.add_space(8.0);
+        divider(ui);
+        ui.add_space(8.0);
+    }
+    caption(ui, title);
+    ui.add_space(4.0);
+    Grid::new(("rustman_settings", title))
+        .num_columns(2)
+        .spacing([20.0, 8.0])
+        .min_col_width(SETTINGS_LABEL_WIDTH)
+        .min_row_height(HEIGHT_SM)
+        .show(ui, rows);
+}
+
 pub fn settings_window(ctx: &egui::Context, open: &mut bool, settings: &mut Settings) -> bool {
     let mut changed = false;
     let screen = ctx.content_rect();
-    let default_pos = (screen.center() - vec2(200.0, 130.0)).max(screen.min);
+    let default_pos = (screen.center() - vec2(230.0, 200.0)).max(screen.min);
     Window::new("Settings")
         .open(open)
         .default_pos(default_pos)
         .resizable(false)
         .collapsible(false)
         .show(ctx, |ui| {
-            Grid::new("rustman_settings")
-                .num_columns(2)
-                .spacing([20.0, 10.0])
-                .min_row_height(28.0)
-                .show(ui, |ui| {
-                    ui.label("Request timeout");
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .add(
-                                DragValue::new(&mut settings.timeout_secs)
-                                    .range(0..=600)
-                                    .suffix(" s"),
-                            )
-                            .changed();
-                        ui.label(RichText::new("0 = no timeout").color(muted(ui)));
-                    });
-                    ui.end_row();
-
-                    ui.label("Follow redirects");
-                    changed |= checkbox(ui, &mut settings.follow_redirects).changed();
-                    ui.end_row();
-
-                    ui.label("Verify TLS certificates");
-                    ui.horizontal(|ui| {
-                        changed |= checkbox(ui, &mut settings.verify_tls).changed();
-                        if !settings.verify_tls {
-                            ui.label(
-                                RichText::new("Insecure: certificates are not checked")
-                                    .color(readable(ui, WARNING)),
-                            );
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Theme");
-                    let themes = [
-                        (true, Some(Icon::Moon), "Dark"),
-                        (false, Some(Icon::Sun), "Light"),
-                    ];
-                    changed |= segmented(ui, &mut settings.dark_mode, &themes);
-                    ui.end_row();
-
-                    ui.label("Cookies");
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            changed |= checkbox(ui, &mut settings.send_cookies).changed();
-                            ui.label("Send cookies from the jar");
-                        });
-                        ui.horizontal(|ui| {
-                            changed |= checkbox(ui, &mut settings.store_cookies).changed();
-                            ui.label("Save cookies from responses");
-                        });
-                    });
-                    ui.end_row();
-
-                    ui.label("History");
-                    ui.horizontal(|ui| {
-                        changed |= checkbox(ui, &mut settings.save_history).changed();
-                        ui.label("Save sent requests");
-                    });
-                    ui.end_row();
-
-                    ui.label("Layout");
-                    let layouts = [
-                        (PaneLayout::Stacked, Some(Icon::Rows), "Stacked"),
-                        (PaneLayout::SideBySide, Some(Icon::Columns), "Side by side"),
-                    ];
-                    changed |= segmented(ui, &mut settings.layout, &layouts);
-                    ui.end_row();
-
-                    ui.label("Zoom");
+            settings_section(ui, "REQUESTS", true, |ui| {
+                ui.label("Request timeout");
+                ui.horizontal(|ui| {
                     changed |= ui
                         .add(
-                            DragValue::new(&mut settings.zoom_percent)
-                                .range(50..=200)
-                                .speed(10.0)
-                                .suffix(" %"),
+                            DragValue::new(&mut settings.timeout_secs)
+                                .range(0..=600)
+                                .suffix(" s"),
                         )
                         .changed();
-                    ui.end_row();
+                    ui.label(RichText::new("0 = no timeout").color(muted(ui)));
                 });
-            ui.allocate_exact_size(vec2(360.0, 0.0), Sense::hover());
+                ui.end_row();
+
+                ui.label("Follow redirects");
+                changed |= checkbox(ui, &mut settings.follow_redirects).changed();
+                ui.end_row();
+
+                ui.label("Verify TLS certificates");
+                ui.horizontal(|ui| {
+                    changed |= checkbox(ui, &mut settings.verify_tls).changed();
+                    if !settings.verify_tls {
+                        ui.label(
+                            RichText::new("Insecure: certificates are not checked")
+                                .color(readable(ui, WARNING)),
+                        );
+                    }
+                });
+                ui.end_row();
+            });
+
+            settings_section(ui, "DATA", false, |ui| {
+                ui.label("Cookies");
+                ui.vertical(|ui| {
+                    changed |=
+                        check_row(ui, &mut settings.send_cookies, "Send cookies from the jar");
+                    changed |= check_row(
+                        ui,
+                        &mut settings.store_cookies,
+                        "Save cookies from responses",
+                    );
+                });
+                ui.end_row();
+
+                ui.label("History");
+                changed |= check_row(ui, &mut settings.save_history, "Save sent requests");
+                ui.end_row();
+            });
+
+            settings_section(ui, "APPEARANCE", false, |ui| {
+                ui.label("Theme");
+                let themes = [
+                    (true, Some(Icon::Moon), "Dark"),
+                    (false, Some(Icon::Sun), "Light"),
+                ];
+                changed |= segmented(ui, &mut settings.dark_mode, &themes);
+                ui.end_row();
+
+                ui.label("Layout");
+                let layouts = [
+                    (PaneLayout::Stacked, Some(Icon::Rows), "Stacked"),
+                    (PaneLayout::SideBySide, Some(Icon::Columns), "Side by side"),
+                ];
+                changed |= segmented(ui, &mut settings.layout, &layouts);
+                ui.end_row();
+
+                ui.label("Zoom");
+                changed |= ui
+                    .add(
+                        DragValue::new(&mut settings.zoom_percent)
+                            .range(50..=200)
+                            .speed(10.0)
+                            .suffix(" %"),
+                    )
+                    .changed();
+                ui.end_row();
+            });
+            ui.allocate_exact_size(vec2(400.0, 0.0), Sense::hover());
         });
     changed
 }
@@ -435,6 +464,14 @@ pub struct CurlImportState {
     pub open: bool,
     text: String,
     error: Option<String>,
+}
+
+impl CurlImportState {
+    /// Fills the text box and the error line, as if the user had typed and imported it.
+    pub fn prefill(&mut self, text: &str, error: Option<&str>) {
+        self.text = text.to_owned();
+        self.error = error.map(str::to_owned);
+    }
 }
 
 /// Clears the parse error once the pasted text changes, so the message always matches the text.
@@ -451,24 +488,50 @@ pub fn curl_import_window(ctx: &egui::Context, state: &mut CurlImportState) -> O
         return None;
     }
     let answer = Modal::new(Id::new("rustman_curl_import")).show(ctx, |ui| {
-        ui.set_width(520.0);
-        ui.label(RichText::new("Import cURL").strong().size(16.0));
+        ui.set_width(540.0);
+        let p = pal(ui);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            icon(ui, Icon::Terminal, 16.0, p.accent_text);
+            modal_title(ui, "Import cURL");
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Paste a curl command, for example from “Copy as cURL” in the browser DevTools.",
+            )
+            .color(p.muted),
+        );
         ui.add_space(8.0);
         let text = ui.add(
             TextEdit::multiline(&mut state.text)
                 .font(TextStyle::Monospace)
+                .margin(Margin::same(10))
                 .desired_rows(10)
                 .desired_width(f32::INFINITY)
                 .hint_text("Paste a curl command"),
         );
         after_curl_text_edit(state, text.changed());
         if let Some(error) = &state.error {
-            ui.label(RichText::new(error).color(readable(ui, DANGER)));
+            ui.add_space(8.0);
+            let color = readable(ui, DANGER);
+            Frame::new()
+                .fill(mix(p.window, DANGER, 0.10))
+                .stroke(egui::Stroke::new(1.0, mix(p.window, DANGER, 0.40)))
+                .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        icon(ui, Icon::Warning, 14.0, color);
+                        ui.label(RichText::new(error).color(color));
+                    });
+                });
         }
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let import = accent_button(ui, "Import").clicked();
-            let cancel = ui.button("Cancel").clicked();
+            let cancel = cancel_button(ui).clicked();
             (cancel, import)
         })
         .inner
@@ -492,7 +555,7 @@ pub fn curl_import_window(ctx: &egui::Context, state: &mut CurlImportState) -> O
 }
 
 /// Frameless button with red text for destructive actions that still ask for confirmation.
-fn ghost_button_colored(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn ghost_button_colored(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let color = readable(ui, DANGER);
     ui.add(egui::Button::new(RichText::new(text).color(color)).frame_when_inactive(false))
 }
@@ -753,5 +816,23 @@ mod tests {
         assert!(parsed.is_none());
         assert!(state.open);
         assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn curl_window_shows_a_prefilled_error_and_keeps_the_text() {
+        let ctx = egui::Context::default();
+        let mut state = CurlImportState {
+            open: true,
+            ..CurlImportState::default()
+        };
+        state.prefill("wget x", Some("Not a curl command"));
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(curl_import_window(ui.ctx(), &mut state).is_none());
+            });
+        }
+        assert!(state.open);
+        assert_eq!(state.text, "wget x");
+        assert_eq!(state.error.as_deref(), Some("Not a curl command"));
     }
 }

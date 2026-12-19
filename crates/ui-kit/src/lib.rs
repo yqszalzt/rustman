@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod code;
+pub mod fonts;
 pub mod icons;
 pub mod kv;
 pub mod theme;
@@ -9,17 +10,22 @@ pub mod widgets;
 
 pub use auth::auth_editor;
 pub use code::{code_editor, code_view, highlight_json, HIGHLIGHT_LIMIT};
+pub use fonts::{
+    font_definitions, install_fonts, semibold_family, semibold_font, strong_text, title_text,
+    SEMIBOLD,
+};
 pub use icons::{icon, icon_button, paint_icon, paint_icon_button, small_icon_button, Icon};
 pub use kv::{count_active, kv_columns, kv_table, KvColumns, KvOptions};
 pub use theme::{
     apply_theme, method_color, mix, muted, pal, palette, readable, status_color, Palette, ACCENT,
-    DANGER, INFO, PURPLE, SUCCESS, WARNING,
+    DANGER, HEIGHT_LG, HEIGHT_MD, HEIGHT_SM, INFO, PURPLE, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    SUCCESS, WARNING,
 };
 pub use widgets::{
     accent_button, accent_button_sized, caption, card, checkbox, checkbox_at, danger_button,
-    elided, empty_state, file_label, ghost_button, human_duration, human_size, icon_text_button,
-    icon_text_button_width, input, method_badge, method_short, pick_file, pill, radio, segmented,
-    tab_bar,
+    divider, elided, empty_state, file_label, ghost_button, hover_amount, human_duration,
+    human_size, icon_text_button, icon_text_button_width, input, keycap, method_badge,
+    method_short, pick_file, pill, radio, segmented, tab_bar,
 };
 
 #[cfg(test)]
@@ -81,5 +87,24 @@ mod tests {
         assert_eq!(status_color(201), SUCCESS);
         assert_eq!(status_color(404), WARNING);
         assert_eq!(method_color(Method::Get), SUCCESS);
+    }
+
+    #[test]
+    fn new_widgets_and_fonts_render_in_both_themes() {
+        let ctx = egui::Context::default();
+        for dark in [true, false] {
+            apply_theme(&ctx, dark);
+            for _ in 0..2 {
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let _ = keycap(ui, "Ctrl");
+                    divider(ui);
+                    ui.label(strong_text(ui, "Strong"));
+                    ui.label(title_text(ui, "Title", 20.0));
+                    let response = icon_button(ui, Icon::Gear, "Settings");
+                    assert!(hover_amount(ui, &response) <= 1.0);
+                    assert_eq!(palette(dark).window == palette(dark).bg, !dark);
+                });
+            }
+        }
     }
 }

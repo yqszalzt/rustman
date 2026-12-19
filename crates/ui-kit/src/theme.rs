@@ -16,6 +16,16 @@ pub const INFO: Color32 = Color32::from_rgb(0x3B, 0x8E, 0xEA);
 pub const PURPLE: Color32 = Color32::from_rgb(0xA3, 0x71, 0xF7);
 const GREY: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
 
+/// Control heights: compact rows and icon buttons, default controls, hero controls.
+pub const HEIGHT_SM: f32 = 28.0;
+pub const HEIGHT_MD: f32 = 32.0;
+pub const HEIGHT_LG: f32 = 36.0;
+
+/// Corner radii: chips and checkboxes, buttons and fields, cards and windows.
+pub const RADIUS_SM: u8 = 5;
+pub const RADIUS_MD: u8 = 7;
+pub const RADIUS_LG: u8 = 10;
+
 /// Colour tokens of one theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
@@ -40,43 +50,51 @@ pub struct Palette {
     pub accent_soft: Color32,
     /// Accent that stays readable as text.
     pub accent_text: Color32,
+    /// Windows, popups and the command palette.
+    pub window: Color32,
+    /// Barely visible dividers and zebra rows.
+    pub subtle: Color32,
 }
 
 /// Colour tokens of the dark or the light theme.
 pub fn palette(dark: bool) -> Palette {
     if dark {
-        let bg = Color32::from_rgb(0x1C, 0x1D, 0x21);
+        let bg = Color32::from_rgb(0x1B, 0x1C, 0x20);
         Palette {
-            chrome: Color32::from_rgb(0x16, 0x17, 0x1A),
+            chrome: Color32::from_rgb(0x14, 0x15, 0x18),
             bg,
-            raised: Color32::from_rgb(0x25, 0x27, 0x2C),
-            input: Color32::from_rgb(0x13, 0x14, 0x17),
-            hover: Color32::from_rgb(0x2B, 0x2D, 0x33),
+            raised: Color32::from_rgb(0x23, 0x25, 0x2A),
+            input: Color32::from_rgb(0x14, 0x15, 0x18),
+            hover: Color32::from_rgb(0x2A, 0x2C, 0x32),
             selected: Color32::from_rgb(0x30, 0x33, 0x3B),
-            border: Color32::from_rgb(0x2C, 0x2E, 0x34),
-            border_strong: Color32::from_rgb(0x3B, 0x3E, 0x46),
-            text: Color32::from_rgb(0xC9, 0xCD, 0xD4),
-            strong: Color32::from_rgb(0xF3, 0xF4, 0xF6),
-            muted: Color32::from_rgb(0x86, 0x8C, 0x97),
-            accent_soft: mix(bg, ACCENT, 0.20),
+            border: Color32::from_rgb(0x2A, 0x2C, 0x32),
+            border_strong: Color32::from_rgb(0x3A, 0x3D, 0x46),
+            text: Color32::from_rgb(0xCB, 0xCF, 0xD6),
+            strong: Color32::from_rgb(0xF4, 0xF5, 0xF7),
+            muted: Color32::from_rgb(0x8A, 0x90, 0x9B),
+            accent_soft: mix(bg, ACCENT, 0.18),
             accent_text: Color32::from_rgb(0xFF, 0x8A, 0x5C),
+            window: Color32::from_rgb(0x22, 0x24, 0x29),
+            subtle: Color32::from_rgb(0x20, 0x22, 0x26),
         }
     } else {
         let bg = Color32::WHITE;
         Palette {
-            chrome: Color32::from_rgb(0xF4, 0xF5, 0xF7),
+            chrome: Color32::from_rgb(0xF5, 0xF6, 0xF8),
             bg,
-            raised: Color32::from_rgb(0xF6, 0xF7, 0xF9),
+            raised: Color32::from_rgb(0xF7, 0xF8, 0xFA),
             input: Color32::WHITE,
-            hover: Color32::from_rgb(0xEA, 0xEC, 0xF0),
-            selected: mix(bg, ACCENT, 0.14),
-            border: Color32::from_rgb(0xE2, 0xE4, 0xE9),
-            border_strong: Color32::from_rgb(0xCD, 0xD1, 0xD8),
-            text: Color32::from_rgb(0x30, 0x34, 0x3B),
-            strong: Color32::from_rgb(0x11, 0x14, 0x18),
-            muted: Color32::from_rgb(0x70, 0x76, 0x84),
-            accent_soft: mix(bg, ACCENT, 0.14),
+            hover: Color32::from_rgb(0xEC, 0xEE, 0xF2),
+            selected: mix(bg, ACCENT, 0.13),
+            border: Color32::from_rgb(0xE4, 0xE6, 0xEB),
+            border_strong: Color32::from_rgb(0xD0, 0xD4, 0xDB),
+            text: Color32::from_rgb(0x2F, 0x34, 0x3B),
+            strong: Color32::from_rgb(0x0F, 0x12, 0x17),
+            muted: Color32::from_rgb(0x6B, 0x72, 0x80),
+            accent_soft: mix(bg, ACCENT, 0.13),
             accent_text: Color32::from_rgb(0xD4, 0x49, 0x0F),
+            window: Color32::WHITE,
+            subtle: Color32::from_rgb(0xF1, 0xF2, 0xF5),
         }
     }
 }
@@ -108,10 +126,14 @@ pub fn readable(ui: &Ui, color: Color32) -> Color32 {
 
 /// Applies the Rustman look and switches between dark and light.
 pub fn apply_theme(ctx: &egui::Context, dark: bool) {
+    crate::fonts::install_fonts(ctx);
     ctx.all_styles_mut(|style| {
+        style.animation_time = 0.12;
+        style.interaction.tooltip_delay = 0.35;
+        style.spacing.tooltip_width = 380.0;
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.interact_size = egui::vec2(40.0, 28.0);
+        style.spacing.interact_size = egui::vec2(40.0, HEIGHT_SM);
         style.spacing.menu_margin = Margin::same(6);
         style.spacing.window_margin = Margin::same(10);
         style.spacing.icon_width = 16.0;
@@ -123,18 +145,18 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
                 TextStyle::Small,
                 FontId::new(11.5, FontFamily::Proportional),
             ),
-            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
             (
                 TextStyle::Button,
-                FontId::new(14.0, FontFamily::Proportional),
+                FontId::new(13.5, FontFamily::Proportional),
             ),
             (
                 TextStyle::Heading,
-                FontId::new(20.0, FontFamily::Proportional),
+                FontId::new(19.0, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
-                FontId::new(13.0, FontFamily::Monospace),
+                FontId::new(12.5, FontFamily::Monospace),
             ),
         ]
         .into();
@@ -155,7 +177,7 @@ fn tune(v: &mut Visuals, dark: bool) {
     v.weak_text_color = Some(p.muted);
     v.hyperlink_color = p.accent_text;
     v.selection.bg_fill = p.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, p.accent_text);
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
     v.text_cursor.stroke = Stroke::new(2.0, ACCENT);
     v.interact_cursor = Some(CursorIcon::PointingHand);
     v.window_highlight_topmost = false;
@@ -166,26 +188,22 @@ fn tune(v: &mut Visuals, dark: bool) {
     v.text_edit_bg_color = Some(p.input);
     v.code_bg_color = p.input;
 
-    v.window_fill = if dark {
-        Color32::from_rgb(0x20, 0x22, 0x26)
-    } else {
-        Color32::WHITE
-    };
+    v.window_fill = p.window;
     v.window_stroke = Stroke::new(1.0, p.border_strong);
-    v.window_corner_radius = CornerRadius::same(10);
-    v.menu_corner_radius = CornerRadius::same(8);
-    let shadow = if dark { 110 } else { 40 };
+    v.window_corner_radius = CornerRadius::same(RADIUS_LG);
+    v.menu_corner_radius = CornerRadius::same(RADIUS_MD + 1);
+    let (window_alpha, popup_alpha) = if dark { (150, 120) } else { (44, 34) };
     v.window_shadow = Shadow {
-        offset: [0, 10],
-        blur: 28,
+        offset: [0, 14],
+        blur: 36,
         spread: 0,
-        color: Color32::from_black_alpha(shadow),
+        color: Color32::from_black_alpha(window_alpha),
     };
     v.popup_shadow = Shadow {
         offset: [0, 6],
-        blur: 16,
+        blur: 18,
         spread: 0,
-        color: Color32::from_black_alpha(shadow),
+        color: Color32::from_black_alpha(popup_alpha),
     };
 
     let radius = CornerRadius::same(6);

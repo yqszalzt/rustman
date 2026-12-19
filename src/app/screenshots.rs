@@ -4,11 +4,13 @@
 //! Output: `target/screenshots/*.png`, or the directory in `RUSTMAN_SHOTS`.
 
 use super::*;
+use std::cell::Cell;
+
 use egui_kittest::Harness;
-use rustman_core::KeyValue;
+use rustman_core::{Cookie, ExtractSource, Extraction, KeyValue};
 use rustman_editor::RequestTab;
 
-const SIZE: [f32; 2] = [1280.0, 800.0];
+pub(super) const SIZE: [f32; 2] = [1280.0, 800.0];
 /// The smallest window the app allows.
 const MIN_SIZE: [f32; 2] = [900.0, 560.0];
 /// The widest the sidebar can be dragged.
@@ -20,7 +22,7 @@ fn shots_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots"))
 }
 
-fn sample_app(name: &str) -> App {
+pub(super) fn sample_app(name: &str) -> App {
     let path = std::env::temp_dir()
         .join(format!("rustman-shots-{}-{name}", std::process::id()))
         .join("workspace.json");
@@ -28,7 +30,7 @@ fn sample_app(name: &str) -> App {
 }
 
 /// Id of the first request whose name contains `name`.
-fn request_named(app: &App, name: &str) -> NodeId {
+pub(super) fn request_named(app: &App, name: &str) -> NodeId {
     let mut ids = Vec::new();
     for col in &app.ws.collections {
         ids.extend(tree::descendant_ids(&Node::Folder(col.clone())));
@@ -40,7 +42,7 @@ fn request_named(app: &App, name: &str) -> NodeId {
         .expect("sample workspace has this request")
 }
 
-fn json_response() -> ResponseData {
+pub(super) fn json_response() -> ResponseData {
     let body = r#"{"args":{},"data":"{\"name\": \"Rustman\", \"fast\": true}","headers":{"Accept":"*/*","Content-Type":"application/json","Host":"httpbin.org","User-Agent":"Rustman/0.1"},"json":{"fast":true,"name":"Rustman"},"origin":"203.0.113.7","url":"https://httpbin.org/post"}"#;
     ResponseData {
         status: 200,
@@ -59,7 +61,12 @@ fn json_response() -> ResponseData {
     }
 }
 
-fn open_with(app: &mut App, name: &str, result: Option<SendResult>, tab: RequestTab) -> NodeId {
+pub(super) fn open_with(
+    app: &mut App,
+    name: &str,
+    result: Option<SendResult>,
+    tab: RequestTab,
+) -> NodeId {
     let id = request_named(app, name);
     app.open_tab(id);
     let rt = app.tabs.entry(id).or_default();
@@ -136,8 +143,22 @@ fn shoot(name: &str, app: App, setup: impl FnOnce(&mut App)) {
     shoot_sized(name, SIZE, app, setup);
 }
 
-fn shoot_sized(name: &str, size: [f32; 2], mut app: App, setup: impl FnOnce(&mut App)) {
+fn shoot_sized(name: &str, size: [f32; 2], app: App, setup: impl FnOnce(&mut App)) {
+    shoot_driven(name, size, app, setup, |_| {});
+}
+
+/// Like [`shoot_sized`], and `drive` can feed input (pointer, drag payload) to the harness
+/// before the frames are rendered.
+fn shoot_driven(
+    name: &str,
+    size: [f32; 2],
+    mut app: App,
+    setup: impl FnOnce(&mut App),
+    drive: impl FnOnce(&mut Harness<'_, App>),
+) {
     setup(&mut app);
+    // Setup opens tabs, which would show "Saving…" in the status bar.
+    app.save_at = None;
     let mut harness = Harness::builder()
         .with_size(egui::Vec2::from(size))
         .wgpu()
@@ -151,6 +172,7 @@ fn shoot_sized(name: &str, size: [f32; 2], mut app: App, setup: impl FnOnce(&mut
             },
             app,
         );
+    drive(&mut harness);
     harness.run_steps(4);
     let image = harness.render().expect("wgpu render");
     let dir = shots_dir();
@@ -260,4 +282,382 @@ fn screenshots() {
         app.open_tab(id);
         app.settings_open = true;
     });
+    shoot("18-palette", sample_app("palette"), |app| {
+        open_with(
+            app,
+            "Create JSON",
+            Some(Ok(json_response())),
+            RequestTab::Params,
+        );
+        app.palette.open_now();
+        app.palette.query = "cr".to_owned();
+    });
+    shoot(
+        "18b-palette-empty-light",
+        sample_app("palette-empty"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            open_with(
+                app,
+                "Create JSON",
+                Some(Ok(json_response())),
+                RequestTab::Params,
+            );
+            app.palette.open_now();
+        },
+    );
+    shoot(
+        "19-statusbar-side-by-side",
+        sample_app("side-by-side"),
+        |app| {
+            app.ws.settings.layout = PaneLayout::SideBySide;
+            app.ws.settings.zoom_percent = 100;
+            app.ws.active_environment = app.ws.environments.first().map(|e| e.id);
+            open_with(
+                app,
+                "Create JSON",
+                Some(Ok(json_response())),
+                RequestTab::Body,
+            );
+            app.mark_dirty();
+        },
+    );
+    shoot("20-welcome-history", sample_app("welcome-history"), |app| {
+        let sent = [
+            ("List query", 45_000, Some(200), None),
+            ("Create JSON", 12 * 60_000, Some(201), None),
+            ("Update form", 3 * 3_600_000, Some(200), None),
+            ("Delete item", 26 * 3_600_000, Some(404), None),
+        ];
+        fill_history(app, &sent);
+    });
+    shoot("20b-welcome-light", sample_app("welcome-light"), |app| {
+        app.ws.settings.dark_mode = false;
+    });
+    shoot("21-history", sample_app("history"), |app| {
+        open_with(
+            app,
+            "Create JSON",
+            Some(Ok(json_response())),
+            RequestTab::Params,
+        );
+        let sent = [
+            ("List query", 20_000, Some(200), None),
+            ("Create JSON", 4 * 60_000, Some(201), None),
+            ("Bearer", 18 * 60_000, None, Some("Could not resolve host")),
+            ("Update form", 3 * 3_600_000, Some(200), None),
+            ("Delete item", 26 * 3_600_000, Some(404), None),
+            ("Basic auth", 30 * 3_600_000, Some(500), None),
+            ("List query", 3 * 86_400_000, Some(200), None),
+            ("Create JSON", 9 * 86_400_000, Some(201), None),
+        ];
+        fill_history(app, &sent);
+        app.sidebar.show_history(true);
+    });
+    shoot("21b-history-light", sample_app("history-light"), |app| {
+        app.ws.settings.dark_mode = false;
+        open_with(
+            app,
+            "Create JSON",
+            Some(Ok(json_response())),
+            RequestTab::Params,
+        );
+        let sent = [
+            ("List query", 20_000, Some(200), None),
+            ("Create JSON", 4 * 60_000, Some(201), None),
+            ("Bearer", 18 * 60_000, None, Some("Could not resolve host")),
+            ("Update form", 3 * 3_600_000, Some(200), None),
+            ("Delete item", 26 * 3_600_000, Some(404), None),
+        ];
+        fill_history(app, &sent);
+        app.sidebar.show_history(true);
+    });
+    shoot("22-cookies-window", sample_app("cookies"), |app| {
+        open_with(app, "List query", None, RequestTab::Params);
+        fill_cookie_jar(app);
+        app.cookie_win.open = true;
+        app.cookie_win.select_domain("httpbin.org");
+    });
+    shoot(
+        "22b-cookies-empty-light",
+        sample_app("cookies-empty"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            open_with(app, "List query", None, RequestTab::Params);
+            app.cookie_win.open = true;
+        },
+    );
+    shoot("23-curl-import", sample_app("curl"), |app| {
+        open_with(app, "List query", None, RequestTab::Params);
+        app.curl_import.open = true;
+        app.curl_import.prefill(CURL_SAMPLE, None);
+    });
+    shoot(
+        "23b-curl-import-error-light",
+        sample_app("curl-error"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            open_with(app, "List query", None, RequestTab::Params);
+            let text = "wget https://httpbin.org/post";
+            let Err(error) = rustman_curl::parse_curl(text) else {
+                panic!("`{text}` is not a curl command");
+            };
+            app.curl_import.open = true;
+            app.curl_import.prefill(text, Some(&error));
+        },
+    );
+    shoot("25-extract-tab", sample_app("extract"), |app| {
+        open_extract(app);
+    });
+    shoot(
+        "25b-extract-tab-light",
+        sample_app("extract-light"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            open_extract(app);
+        },
+    );
+    shoot("26-response-cookies", sample_app("resp-cookies"), |app| {
+        open_response_cookies(app);
+    });
+    shoot(
+        "26b-response-cookies-light",
+        sample_app("resp-cookies-light"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            open_response_cookies(app);
+        },
+    );
+    shoot("27-form-data-files", sample_app("form-files"), |app| {
+        open_form_data_files(app);
+    });
+    shoot(
+        "27b-form-data-files-light",
+        sample_app("form-files-light"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            open_form_data_files(app);
+        },
+    );
+    shoot("28-binary-body", sample_app("binary"), |app| {
+        open_binary(app, "binary");
+    });
+    shoot("28b-binary-body-light", sample_app("binary-light"), |app| {
+        app.ws.settings.dark_mode = false;
+        open_binary(app, "binary-light");
+    });
+    shoot_sized(
+        "28c-binary-narrow",
+        MIN_SIZE,
+        sample_app("binary-narrow"),
+        |app| {
+            app.sidebar_width = MAX_SIDEBAR;
+            open_binary(app, "binary-narrow");
+        },
+    );
+    shoot_sized(
+        "26c-cookies-narrow-light",
+        MIN_SIZE,
+        sample_app("cookies-narrow"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            app.sidebar_width = MAX_SIDEBAR;
+            open_response_cookies(app);
+        },
+    );
+    // A request is dragged over the lower edge of "Create JSON": an insertion line shows.
+    let dragged = Cell::new(None);
+    shoot_driven(
+        "24-drag-indicator",
+        SIZE,
+        sample_app("drag"),
+        |app| {
+            open_with(
+                app,
+                "Create JSON",
+                Some(Ok(json_response())),
+                RequestTab::Params,
+            );
+            dragged.set(Some(request_named(app, "Bearer")));
+        },
+        |harness| drag_over(harness, &dragged, egui::pos2(150.0, 266.0)),
+    );
+    // A request is dragged over a folder: the folder is outlined.
+    shoot_driven(
+        "24b-drag-into-folder-light",
+        SIZE,
+        sample_app("drag-folder"),
+        |app| {
+            app.ws.settings.dark_mode = false;
+            open_with(
+                app,
+                "Create JSON",
+                Some(Ok(json_response())),
+                RequestTab::Params,
+            );
+            dragged.set(Some(request_named(app, "Update form")));
+        },
+        |harness| drag_over(harness, &dragged, egui::pos2(150.0, 306.0)),
+    );
+}
+
+/// "Create JSON" on the Extract tab with four rules, one of them disabled.
+fn open_extract(app: &mut App) {
+    let id = open_with(
+        app,
+        "Create JSON",
+        Some(Ok(json_response())),
+        RequestTab::Extract,
+    );
+    let item = tree::find_request_mut(&mut app.ws.collections, id).expect("request exists");
+    let rule = |variable: &str, source: ExtractSource, path: &str| Extraction {
+        variable: variable.to_owned(),
+        source,
+        path: path.to_owned(),
+        ..Extraction::default()
+    };
+    item.request.extract = vec![
+        rule("token", ExtractSource::JsonBody, "json.name"),
+        rule("origin", ExtractSource::JsonBody, "origin"),
+        rule("etag", ExtractSource::Header, "ETag"),
+        Extraction {
+            enabled: false,
+            ..rule("session", ExtractSource::Cookie, "session")
+        },
+        rule("lastStatus", ExtractSource::Status, ""),
+    ];
+}
+
+/// A response that followed a redirect and set three cookies, on the Cookies tab.
+fn open_response_cookies(app: &mut App) {
+    let now = now_ms() / 1000;
+    let cookie = |name: &str, value: &str, expires: Option<i64>| Cookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        domain: "httpbin.org".to_owned(),
+        path: "/".to_owned(),
+        expires,
+        ..Cookie::default()
+    };
+    let mut session = cookie("session", "9f8b2c4e1d7a4f0b8c3d5e6f7a8b9c0d", None);
+    session.http_only = true;
+    session.secure = true;
+    session.same_site = "Lax".to_owned();
+    let mut theme = cookie("theme", "dark", Some(now + 30 * 86_400));
+    theme.host_only = false;
+    let stale = cookie("tracking", "off", Some(now - 3_600));
+    let resp = ResponseData {
+        set_cookies: vec![session, theme, stale],
+        redirects: 1,
+        final_url: "https://httpbin.org/cookies".to_owned(),
+        ..json_response()
+    };
+    let id = open_with(app, "Create JSON", Some(Ok(resp)), RequestTab::Params);
+    app.tabs
+        .get_mut(&id)
+        .expect("tab runtime exists")
+        .response
+        .select_cookies();
+}
+
+/// "Update form" with a form-data body that mixes text fields and file rows.
+fn open_form_data_files(app: &mut App) {
+    let id = open_with(
+        app,
+        "Update form",
+        Some(Ok(json_response())),
+        RequestTab::Body,
+    );
+    let item = tree::find_request_mut(&mut app.ws.collections, id).expect("request exists");
+    let file = |key: &str, path: &str| KeyValue {
+        kind: rustman_core::FieldKind::File,
+        ..KeyValue::new(key, path)
+    };
+    item.request.body.kind = rustman_core::BodyKind::FormData;
+    item.request.body.form_data = vec![
+        kv("title", "Quarterly report"),
+        file("document", "/home/me/reports/q4-2026.pdf"),
+        disabled(kv("draft", "true")),
+        file("avatar", "{{assetsDir}}/avatar.png"),
+    ];
+}
+
+/// "Update form" with a binary body: a real file, so its size shows.
+fn open_binary(app: &mut App, name: &str) {
+    let dir = std::env::temp_dir().join(format!("rustman-shots-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let file = dir.join("avatar-photo.png");
+    std::fs::write(&file, vec![0u8; 248_320]).expect("write sample file");
+    let id = open_with(
+        app,
+        "Update form",
+        Some(Ok(json_response())),
+        RequestTab::Body,
+    );
+    let item = tree::find_request_mut(&mut app.ws.collections, id).expect("request exists");
+    item.request.body.kind = rustman_core::BodyKind::Binary;
+    item.request.body.binary_path = file.to_string_lossy().into_owned();
+}
+
+const CURL_SAMPLE: &str = "curl -X POST 'https://httpbin.org/post?source=cli' \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.session' \\\n  --data '{\"name\": \"Rustman\", \"fast\": true}'";
+
+/// Adds history entries for the sample requests named in `rows`: (name, age in ms, status, error).
+pub(super) fn fill_history(app: &mut App, rows: &[(&str, i64, Option<u16>, Option<&str>)]) {
+    let now = now_ms();
+    for &(name, age, status, error) in rows {
+        let id = request_named(app, name);
+        let Some(item) = tree::find_request(&app.ws.collections, id) else {
+            continue;
+        };
+        let entry = HistoryEntry {
+            sent_at_ms: now - age,
+            source: Some(id),
+            name: item.name.clone(),
+            url: item
+                .request
+                .url
+                .replace("{{baseUrl}}", "https://httpbin.org"),
+            request: item.request.clone(),
+            status,
+            error: error.map(str::to_owned),
+            elapsed_ms: 120,
+            size: 2048,
+            ..HistoryEntry::default()
+        };
+        app.history.push(entry);
+    }
+}
+
+/// Puts a few cookies of two domains into the jar.
+fn fill_cookie_jar(app: &mut App) {
+    let now = now_ms() / 1000;
+    let cookie = |name: &str, value: &str, domain: &str, expires: Option<i64>| Cookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        domain: domain.to_owned(),
+        host_only: true,
+        expires,
+        ..Cookie::default()
+    };
+    let mut session = cookie("session", "9f8b2c4e1d7a4f0b8c3d", "httpbin.org", None);
+    session.http_only = true;
+    session.secure = true;
+    let mut theme = cookie("theme", "dark", "httpbin.org", Some(now + 30 * 86_400));
+    theme.host_only = false;
+    let mut disabled_cookie = cookie("tracking", "off", "httpbin.org", Some(now + 86_400));
+    disabled_cookie.enabled = false;
+    app.ws.cookies = vec![
+        session,
+        theme,
+        disabled_cookie,
+        cookie("sid", "a1b2c3", "api.example.com", None),
+        cookie("lang", "en", "api.example.com", Some(now + 3_600)),
+    ];
+}
+
+/// Starts a drag of `dragged` and holds the pointer at `pos`.
+fn drag_over(harness: &mut Harness<'_, App>, dragged: &Cell<Option<NodeId>>, pos: egui::Pos2) {
+    let id = dragged.take().expect("setup chose the dragged request");
+    egui::DragAndDrop::set_payload(&harness.ctx, id);
+    harness.hover_at(pos);
 }

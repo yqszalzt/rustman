@@ -1,16 +1,22 @@
 //! History mode of the sidebar: sent requests grouped by age.
 
+use std::sync::Arc;
+
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, CornerRadius, FontId, Id, Layout, Modal, Rect, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, TextStyle, Ui,
+    pos2, vec2, Align, Align2, CornerRadius, FontId, Galley, Id, Layout, Modal, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextStyle, Ui,
 };
 use rustman_core::{Folder, HistoryEntry, NodeId};
 use rustman_ui_kit::{
     accent_button, caption, danger_button, elided, empty_state, human_duration, human_size,
-    method_color, method_short, mix, muted, pal, readable, status_color, Icon, DANGER,
+    method_color, method_short, mix, muted, pal, readable, semibold_font, status_color, title_text,
+    Icon, DANGER,
 };
 
-use crate::{locate, menu_item, paint_background, SidebarAction, SidebarState};
+use crate::{
+    cancel_button, locate, menu_item, no_match, paint_background, SidebarAction, SidebarState,
+};
 use crate::{LEFT_PAD, METHOD_COLUMN, RIGHT_PAD};
 
 const HISTORY_ROW_HEIGHT: f32 = 40.0;
@@ -77,6 +83,30 @@ fn strip_scheme(url: &str) -> &str {
     }
 }
 
+/// Single-line URL with the host emphasised and the path muted, cut with "…" at `max_width`.
+fn url_galley(ui: &Ui, url: &str, max_width: f32) -> Arc<Galley> {
+    let p = pal(ui);
+    let (host, rest) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
+    let mut job = LayoutJob::default();
+    job.append(
+        host,
+        0.0,
+        TextFormat::simple(semibold_font(ui, 13.5), p.strong),
+    );
+    job.append(
+        rest,
+        0.0,
+        TextFormat::simple(TextStyle::Body.resolve(ui.style()), p.muted),
+    );
+    job.wrap = TextWrapping {
+        max_width: max_width.max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
 /// Draws the history list.
 pub(crate) fn show(
     ui: &mut Ui,
@@ -97,10 +127,7 @@ pub(crate) fn show(
     }
     let hits = filter_history(history, &state.filter);
     if hits.is_empty() {
-        ui.add_space(10.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new("No requests match").color(muted(ui)));
-        });
+        no_match(ui);
         return;
     }
     ScrollArea::vertical()
@@ -190,13 +217,7 @@ fn history_row(
     } else {
         strip_scheme(&entry.url)
     };
-    let url_galley = elided(
-        ui,
-        url,
-        TextStyle::Body.resolve(ui.style()),
-        p.text,
-        pill_rect.left() - 8.0 - text_x,
-    );
+    let url_galley = url_galley(ui, url, pill_rect.left() - 8.0 - text_x);
     painter.galley(
         pos2(text_x, line1 - url_galley.size().y / 2.0),
         url_galley,
@@ -289,16 +310,16 @@ pub(crate) fn confirm_modal(
     let mut cancelled = false;
     let modal = Modal::new(Id::new("rustman_sidebar_history_confirm")).show(ui.ctx(), |ui| {
         ui.set_width(340.0);
-        ui.label(RichText::new(title).strong().size(16.0));
+        ui.label(title_text(ui, title, 16.0));
         ui.add_space(2.0);
         ui.label(RichText::new(text).color(muted(ui)));
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             confirmed = match pending {
                 HistoryConfirm::Restore(_) => accent_button(ui, button).clicked(),
                 HistoryConfirm::Clear => danger_button(ui, button).clicked(),
             };
-            cancelled = ui.button("Cancel").clicked();
+            cancelled = cancel_button(ui).clicked();
         });
     });
     if confirmed {

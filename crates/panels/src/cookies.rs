@@ -10,10 +10,13 @@ use rustman_cookies::{format_cookie_date, group_by_domain, parse_cookie_date, st
 use rustman_core::Cookie;
 use rustman_ui_kit::{
     accent_button, caption, checkbox, danger_button, empty_state, ghost_button, input, muted,
-    readable, small_icon_button, Icon, DANGER,
+    readable, small_icon_button, title_text, Icon, DANGER, HEIGHT_SM,
 };
 
-const COOKIE_WINDOW_SIZE: egui::Vec2 = vec2(760.0, 440.0);
+use crate::common::{cancel_button, list_row, modal_title, Trailing};
+use crate::ghost_button_colored;
+
+const COOKIE_WINDOW_SIZE: egui::Vec2 = vec2(980.0, 460.0);
 const DOMAIN_LIST_WIDTH: f32 = 200.0;
 
 /// Editable cell of a cookie row that can hold text not yet applied.
@@ -36,6 +39,14 @@ pub struct CookieWindowState {
     /// Cleared when the selection changes.
     drafts: BTreeMap<(usize, Field), String>,
     confirm_clear: bool,
+}
+
+impl CookieWindowState {
+    /// Selects `domain` in the manager, as if it was clicked in the list.
+    pub fn select_domain(&mut self, domain: &str) {
+        self.domain = Some(domain.to_owned());
+        self.drafts.clear();
+    }
 }
 
 /// Reads the Expires field: "Session" or empty is a session cookie, otherwise a cookie date.
@@ -184,7 +195,9 @@ pub fn cookies_window(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let has_cookies = !jar.is_empty();
                     let clear = ui
-                        .add_enabled_ui(has_cookies, |ui| ghost_button(ui, "Clear all").clicked())
+                        .add_enabled_ui(has_cookies, |ui| {
+                            ghost_button_colored(ui, "Clear all").clicked()
+                        })
                         .inner;
                     if clear {
                         state.confirm_clear = true;
@@ -214,13 +227,14 @@ pub fn cookies_window(
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 for (domain, indices) in groups
                                     .iter()
                                     .filter(|(d, _)| domain_visible(d, &state.filter))
                                 {
-                                    let label = format!("{domain} ({})", indices.len());
                                     let selected = state.domain.as_deref() == Some(domain.as_str());
-                                    if ui.selectable_label(selected, label).clicked() {
+                                    let trailing = Trailing::Count(indices.len());
+                                    if list_row(ui, selected, domain, &trailing).clicked() {
                                         select = Some(domain.clone());
                                     }
                                 }
@@ -261,13 +275,13 @@ pub fn cookies_window(
                         .unwrap_or_default();
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(domain.as_str()).strong());
+                        ui.label(title_text(ui, domain.as_str(), 15.0));
                         ui.label(
                             RichText::new(format!("{} cookie(s)", indices.len()))
                                 .color(muted(ui)),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            delete_domain = ghost_button(ui, "Delete domain").clicked();
+                            delete_domain = ghost_button_colored(ui, "Delete domain").clicked();
                         });
                     });
                     ui.add_space(4.0);
@@ -295,18 +309,12 @@ pub fn cookies_window(
                                         };
                                         changed |= checkbox(ui, &mut cookie.enabled).changed();
                                         changed |= ui
-                                            .add(
-                                                input(&mut cookie.name)
-                                                    .id_salt(("cookie_name", i))
-                                                    .desired_width(140.0),
-                                            )
+                                            .add_sized([110.0, HEIGHT_SM], input(&mut cookie.name)
+                                                    .id_salt(("cookie_name", i)))
                                             .changed();
                                         changed |= ui
-                                            .add(
-                                                input(&mut cookie.value)
-                                                    .id_salt(("cookie_value", i))
-                                                    .desired_width(200.0),
-                                            )
+                                            .add_sized([150.0, HEIGHT_SM], input(&mut cookie.value)
+                                                    .id_salt(("cookie_value", i)))
                                             .changed();
 
                                         let key = (i, Field::Path);
@@ -315,11 +323,8 @@ pub fn cookies_window(
                                             .get(&key)
                                             .cloned()
                                             .unwrap_or_else(|| cookie.path.clone());
-                                        let path = ui.add(
-                                            input(&mut path_text)
-                                                .id_salt(("cookie_path", i))
-                                                .desired_width(80.0),
-                                        );
+                                        let path = ui.add_sized([64.0, HEIGHT_SM], input(&mut path_text)
+                                                .id_salt(("cookie_path", i)));
                                         let error = if path.changed() {
                                             match apply_path_edit(cookie, &path_text) {
                                                 Ok(edited) => {
@@ -346,11 +351,8 @@ pub fn cookies_window(
                                             .get(&key)
                                             .cloned()
                                             .unwrap_or_else(|| expires_text(cookie.expires));
-                                        let expires = ui.add(
-                                            input(&mut text)
-                                                .id_salt(("cookie_expires", i))
-                                                .desired_width(170.0),
-                                        );
+                                        let expires = ui.add_sized([190.0, HEIGHT_SM], input(&mut text)
+                                                .id_salt(("cookie_expires", i)));
                                         let error = if expires.changed() {
                                             match apply_expires_edit(cookie, &text) {
                                                 Ok(edited) => {
@@ -383,18 +385,12 @@ pub fn cookies_window(
 
                                     // Placeholder row: typing a name and pressing Enter or Add creates a cookie.
                                     ui.label(RichText::new("+").color(muted(ui)));
-                                    let name_resp = ui.add(
-                                        input(&mut state.new_name)
+                                    let name_resp = ui.add_sized([110.0, HEIGHT_SM], input(&mut state.new_name)
                                             .id_salt("rustman_cookie_new_name")
-                                            .hint_text("Name")
-                                            .desired_width(140.0),
-                                    );
-                                    let value_resp = ui.add(
-                                        input(&mut state.new_value)
+                                            .hint_text("Name"));
+                                    let value_resp = ui.add_sized([150.0, HEIGHT_SM], input(&mut state.new_value)
                                             .id_salt("rustman_cookie_new_value")
-                                            .hint_text("Value")
-                                            .desired_width(200.0),
-                                    );
+                                            .hint_text("Value"));
                                     for _ in 0..4 {
                                         ui.label("");
                                     }
@@ -444,15 +440,13 @@ pub fn cookies_window(
         let count = jar.len();
         let answer = Modal::new(Id::new("rustman_cookie_clear")).show(ctx, |ui| {
             ui.set_width(320.0);
-            ui.label(
-                RichText::new(format!("Delete all {count} cookies?"))
-                    .strong()
-                    .size(16.0),
-            );
-            ui.add_space(10.0);
+            modal_title(ui, &format!("Delete all {count} cookies?"));
+            ui.add_space(2.0);
+            ui.label(RichText::new("This cannot be undone.").color(muted(ui)));
+            ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let delete = danger_button(ui, "Delete").clicked();
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = cancel_button(ui).clicked();
                 (cancel, delete)
             })
             .inner
@@ -625,5 +619,21 @@ mod tests {
         };
         assert!(!run_frame(&ctx, &mut state, &mut jar));
         assert_eq!(state.domain, None);
+    }
+
+    #[test]
+    fn select_domain_shows_its_cookies_without_changing_the_jar() {
+        let ctx = egui::Context::default();
+        let mut state = CookieWindowState {
+            open: true,
+            ..CookieWindowState::default()
+        };
+        state.select_domain("a.com");
+        let mut jar = vec![cookie("sid", "a.com", None), cookie("x", "b.com", None)];
+        for _ in 0..2 {
+            assert!(!run_frame(&ctx, &mut state, &mut jar));
+        }
+        assert_eq!(state.domain.as_deref(), Some("a.com"));
+        assert_eq!(jar.len(), 2);
     }
 }
