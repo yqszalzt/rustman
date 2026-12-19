@@ -6,14 +6,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine as _;
 use rustman_core::model::{
-    ApiKeyLocation, Auth, AuthKind, BodyKind, KeyValue, Method, RequestData, ResponseData, Settings,
+    ApiKeyLocation, Auth, AuthKind, BodyKind, Cookie, FieldKind, KeyValue, Method, RequestData,
+    ResponseData, Settings,
 };
-use ureq::ResponseExt;
+
+pub mod extract;
 
 pub type Vars = HashMap<String, String>;
 
 pub const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
-pub const USER_AGENT: &str = "Rustman/0.1";
+pub const USER_AGENT: &str = concat!("Rustman/", env!("CARGO_PKG_VERSION"));
+const MAX_REDIRECTS: u32 = 10;
 
 pub fn collect_vars(collection_vars: &[KeyValue], env_vars: Option<&[KeyValue]>) -> Vars {
     let env = env_vars.unwrap_or_default();
@@ -64,11 +67,20 @@ pub struct Prepared {
     pub body: PreparedBody,
 }
 
+/// One field of a multipart body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Text { name: String, value: String },
+    File { name: String, path: String },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreparedBody {
     None,
     Bytes(Vec<u8>),
-    Multipart(Vec<(String, String)>),
+    Multipart(Vec<Part>),
+    /// The whole body is the content of this file, read at send time.
+    File(String),
 }
 
 pub fn prepare(req: &RequestData, auth: &Auth, vars: &Vars) -> Result<Prepared, String> {
@@ -162,11 +174,33 @@ pub fn prepare(req: &RequestData, auth: &Auth, vars: &Vars) -> Result<Prepared, 
             }
         }
         BodyKind::FormData => {
-            let rows = substituted_rows(&req.body.form_data, vars);
-            if rows.is_empty() {
+            let parts: Vec<Part> = req
+                .body
+                .form_data
+                .iter()
+                .filter(|kv| kv.is_active())
+                .map(|kv| {
+                    let name = substitute(&kv.key, vars);
+                    let value = substitute(&kv.value, vars);
+                    match kv.kind {
+                        FieldKind::Text => Part::Text { name, value },
+                        FieldKind::File => Part::File { name, path: value },
+                    }
+                })
+                .collect();
+            if parts.is_empty() {
                 PreparedBody::None
             } else {
-                PreparedBody::Multipart(rows)
+                PreparedBody::Multipart(parts)
+            }
+        }
+        BodyKind::Binary => {
+            let path = substitute(&req.body.binary_path, vars).trim().to_string();
+            if path.is_empty() {
+                PreparedBody::None
+            } else {
+                add_unless_present(&mut headers, "Content-Type", mime_for_path(&path));
+                PreparedBody::File(path)
             }
         }
     };
@@ -182,19 +216,83 @@ pub fn prepare(req: &RequestData, auth: &Auth, vars: &Vars) -> Result<Prepared, 
     })
 }
 
-pub fn encode_multipart(fields: &[(String, String)], boundary: &str) -> Vec<u8> {
-    let mut out = String::new();
-    for (name, value) in fields {
-        let name = name.replace('"', "%22");
-        out.push_str(&format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-        ));
+/// Content type guessed from the file extension, case-insensitive.
+pub fn mime_for_path(path: &str) -> &'static str {
+    let name = file_name(path);
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "txt" => "text/plain",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "js" => "text/javascript",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
     }
-    out.push_str(&format!("--{boundary}--\r\n"));
-    out.into_bytes()
 }
 
-pub fn execute(p: &Prepared, settings: &Settings) -> Result<ResponseData, String> {
+pub fn encode_multipart(parts: &[Part], boundary: &str) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text { name, value } => {
+                let name = name.replace('"', "%22");
+                out.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            Part::File { name, path } => {
+                let bytes = read_file(path)?;
+                let name = name.replace('"', "%22");
+                let filename = file_name(path).replace('"', "%22");
+                let mime = mime_for_path(path);
+                out.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(&bytes);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok(out)
+}
+
+pub fn execute(p: &Prepared, settings: &Settings, jar: &[Cookie]) -> Result<ResponseData, String> {
+    let mut hop_url = url::Url::parse(&p.url).map_err(|e| format!("Invalid URL: {e}"))?;
+
+    let mut headers = p.headers.clone();
+    let mut payload = match &p.body {
+        PreparedBody::None => None,
+        PreparedBody::Bytes(bytes) => Some(bytes.clone()),
+        PreparedBody::Multipart(parts) => {
+            let boundary = boundary();
+            let encoded = encode_multipart(parts, &boundary)?;
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+            headers.push((
+                "Content-Type".to_string(),
+                format!("multipart/form-data; boundary={boundary}"),
+            ));
+            Some(encoded)
+        }
+        PreparedBody::File(path) => Some(read_file(path)?),
+    };
+
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(if settings.timeout_secs == 0 {
@@ -202,7 +300,7 @@ pub fn execute(p: &Prepared, settings: &Settings) -> Result<ResponseData, String
         } else {
             Some(Duration::from_secs(settings.timeout_secs))
         })
-        .max_redirects(if settings.follow_redirects { 10 } else { 0 })
+        .max_redirects(0)
         .max_redirects_will_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -212,52 +310,104 @@ pub fn execute(p: &Prepared, settings: &Settings) -> Result<ResponseData, String
         .build()
         .new_agent();
 
-    let mut headers = p.headers.clone();
-    let payload = match &p.body {
-        PreparedBody::None => None,
-        PreparedBody::Bytes(bytes) => Some(bytes.clone()),
-        PreparedBody::Multipart(fields) => {
-            let boundary = boundary();
-            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-            headers.push((
-                "Content-Type".to_string(),
-                format!("multipart/form-data; boundary={boundary}"),
-            ));
-            Some(encode_multipart(fields, &boundary))
-        }
-    };
-
+    let mut method = p.method;
+    let mut local_jar: Vec<Cookie> = jar.to_vec();
+    let mut set_cookies: Vec<Cookie> = Vec::new();
+    let mut redirects: u32 = 0;
     let started = Instant::now();
-    let mut response =
-        send_with(&agent, p.method, &p.url, &headers, payload).map_err(|e| describe(&e))?;
-    let status = response.status();
-    let final_url = response.get_uri().to_string();
-    let response_headers: Vec<(String, String)> = response
-        .headers()
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_string(),
-                String::from_utf8_lossy(value.as_bytes()).into_owned(),
-            )
-        })
-        .collect();
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY_BYTES)
-        .read_to_vec()
-        .map_err(|e| describe(&e))?;
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    Ok(ResponseData {
-        status: status.as_u16(),
-        status_text: status.canonical_reason().unwrap_or("").to_string(),
-        headers: response_headers,
-        body,
-        elapsed_ms,
-        final_url,
-    })
+    loop {
+        let now = rustman_cookies::now_secs();
+        if redirects > 0
+            && settings.timeout_secs > 0
+            && started.elapsed() >= Duration::from_secs(settings.timeout_secs)
+        {
+            return Err("Request timed out".to_string());
+        }
+        let mut hop_headers = headers.clone();
+        if settings.send_cookies {
+            add_jar_cookies(&mut hop_headers, &local_jar, &hop_url, now);
+        }
+        let mut response = send_with(
+            &agent,
+            method,
+            hop_url.as_str(),
+            &hop_headers,
+            payload.clone(),
+        )
+        .map_err(|e| describe(&e))?;
+        let status = response.status();
+        let response_headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        for (name, value) in &response_headers {
+            if !name.eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            if let Some(cookie) = rustman_cookies::parse_set_cookie(value, &hop_url, now) {
+                set_cookies.push(cookie.clone());
+                rustman_cookies::store(&mut local_jar, cookie, now);
+            }
+        }
+
+        let code = status.as_u16();
+        if settings.follow_redirects
+            && matches!(code, 301 | 302 | 303 | 307 | 308)
+            && redirects < MAX_REDIRECTS
+        {
+            let next = response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .and_then(|(_, v)| hop_url.join(v.trim()).ok())
+                .filter(|u| matches!(u.scheme(), "http" | "https"));
+            if let Some(next) = next {
+                let drop_body =
+                    code == 303 || (matches!(code, 301 | 302) && method == Method::Post);
+                if drop_body {
+                    if method != Method::Head {
+                        method = Method::Get;
+                    }
+                    payload = None;
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                }
+                if origin(&next) != origin(&hop_url) {
+                    headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("authorization")
+                            && !k.eq_ignore_ascii_case("cookie")
+                    });
+                }
+                hop_url = next;
+                redirects += 1;
+                continue;
+            }
+        }
+
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|e| describe(&e))?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        return Ok(ResponseData {
+            status: code,
+            status_text: status.canonical_reason().unwrap_or("").to_string(),
+            headers: response_headers,
+            body,
+            elapsed_ms,
+            final_url: hop_url.to_string(),
+            set_cookies,
+            redirects,
+        });
+    }
 }
 
 pub fn to_curl(p: &Prepared) -> String {
@@ -281,13 +431,27 @@ pub fn to_curl(p: &Prepared) -> String {
                 shell_quote(&String::from_utf8_lossy(bytes))
             ));
         }
-        PreparedBody::Multipart(fields) => {
-            for (name, value) in fields {
-                out.push_str(&format!(
-                    " \\\n  --form {}",
-                    shell_quote(&format!("{name}={value}"))
-                ));
+        PreparedBody::Multipart(parts) => {
+            for part in parts {
+                let (option, field) = match part {
+                    Part::Text { name, value } if value.starts_with(['@', '<']) => {
+                        ("--form-string", format!("{name}={value}"))
+                    }
+                    Part::Text { name, value } => ("--form", format!("{name}={value}")),
+                    Part::File { name, path } if path.contains([';', ',']) => {
+                        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+                        ("--form", format!("{name}=@\"{escaped}\""))
+                    }
+                    Part::File { name, path } => ("--form", format!("{name}=@{path}")),
+                };
+                out.push_str(&format!(" \\\n  {option} {}", shell_quote(&field)));
             }
+        }
+        PreparedBody::File(path) => {
+            out.push_str(&format!(
+                " \\\n  --data-binary {}",
+                shell_quote(&format!("@{path}"))
+            ));
         }
     }
     out
@@ -311,6 +475,57 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
 fn add_unless_present(headers: &mut Vec<(String, String)>, name: &str, value: impl Into<String>) {
     if !has_header(headers, name) {
         headers.push((name.to_string(), value.into()));
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("Cannot read file {path}: {e}"))
+}
+
+fn origin(url: &url::Url) -> (String, Option<String>, Option<u16>) {
+    (
+        url.scheme().to_string(),
+        url.host_str().map(str::to_ascii_lowercase),
+        url.port_or_known_default(),
+    )
+}
+
+/// Adds the jar cookies matching `url` to the `Cookie` header, keeping an explicit one first.
+fn add_jar_cookies(headers: &mut Vec<(String, String)>, jar: &[Cookie], url: &url::Url, now: i64) {
+    let Some(jar_header) = rustman_cookies::cookie_header(jar, url, now) else {
+        return;
+    };
+    let Some((_, explicit)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+    else {
+        headers.push(("Cookie".to_string(), jar_header));
+        return;
+    };
+    let names: Vec<&str> = explicit
+        .split(';')
+        .map(|pair| pair.split_once('=').map_or(pair, |(name, _)| name).trim())
+        .collect();
+    let extra: Vec<&str> = jar_header
+        .split("; ")
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
+            !names.contains(&name)
+        })
+        .collect();
+    if extra.is_empty() {
+        return;
+    }
+    let extra = extra.join("; ");
+    if explicit.trim().is_empty() {
+        *explicit = extra;
+    } else {
+        explicit.push_str("; ");
+        explicit.push_str(&extra);
     }
 }
 
@@ -424,6 +639,10 @@ mod tests {
     }
 
     fn read_request(stream: &mut TcpStream) -> String {
+        String::from_utf8_lossy(&read_request_bytes(stream)).into_owned()
+    }
+
+    fn read_request_bytes(stream: &mut TcpStream) -> Vec<u8> {
         let mut data = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
@@ -448,7 +667,7 @@ mod tests {
                 }
             }
         }
-        String::from_utf8_lossy(&data).into_owned()
+        data
     }
 
     fn serve_once(canned: &'static str) -> (u16, mpsc::Receiver<String>) {
@@ -462,6 +681,80 @@ mod tests {
             stream.write_all(canned.as_bytes()).expect("write response");
         });
         (port, rx)
+    }
+
+    fn bind() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        (listener, port)
+    }
+
+    /// Answers one connection per canned response, in order; yields every raw request.
+    fn serve_script(listener: TcpListener, responses: Vec<String>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for canned in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let request = read_request_bytes(&mut stream);
+                tx.send(request).expect("send captured request");
+                stream.write_all(canned.as_bytes()).expect("write response");
+            }
+        });
+        rx
+    }
+
+    fn redirect(code: &str, location: &str, extra: &str) -> String {
+        format!(
+            "HTTP/1.1 {code} Redirect\r\nLocation: {location}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn ok_response() -> String {
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+    }
+
+    fn text(raw: Vec<u8>) -> String {
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    fn prepared(method: Method, url: String, body: PreparedBody) -> Prepared {
+        Prepared {
+            method,
+            url,
+            headers: vec![],
+            body,
+        }
+    }
+
+    fn jar_cookie(name: &str, value: &str) -> Cookie {
+        Cookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: "127.0.0.1".to_string(),
+            host_only: true,
+            path: "/".to_string(),
+            ..Cookie::default()
+        }
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustman-engine-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write temp file");
+        path
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        if let Some(dir) = path.parent() {
+            std::fs::remove_dir_all(dir).expect("remove temp dir");
+        }
     }
 
     #[test]
@@ -622,7 +915,7 @@ mod tests {
             p.headers,
             vec![
                 pair("X-On", "2"),
-                pair("User-Agent", "Rustman/0.1"),
+                pair("User-Agent", USER_AGENT),
                 pair("Accept", "*/*"),
             ]
         );
@@ -772,7 +1065,13 @@ mod tests {
             ..Body::default()
         };
         let p = prepare(&r, &Auth::default(), &Vars::new()).expect("prepare succeeds");
-        assert_eq!(p.body, PreparedBody::Multipart(vec![pair("a", "1")]));
+        assert_eq!(
+            p.body,
+            PreparedBody::Multipart(vec![Part::Text {
+                name: "a".to_string(),
+                value: "1".to_string()
+            }])
+        );
         assert_eq!(count_header(&p, "content-type"), 0);
     }
 
@@ -782,7 +1081,7 @@ mod tests {
             prepare(&req("http://h/"), &Auth::default(), &Vars::new()).expect("prepare succeeds");
         assert_eq!(count_header(&p, "User-Agent"), 1);
         assert_eq!(count_header(&p, "Accept"), 1);
-        assert!(p.headers.contains(&pair("User-Agent", "Rustman/0.1")));
+        assert!(p.headers.contains(&pair("User-Agent", USER_AGENT)));
         assert!(p.headers.contains(&pair("Accept", "*/*")));
     }
 
@@ -792,15 +1091,18 @@ mod tests {
         r.headers = vec![KeyValue::new("user-agent", "mine")];
         let p = prepare(&r, &Auth::default(), &Vars::new()).expect("prepare succeeds");
         assert_eq!(count_header(&p, "User-Agent"), 1);
-        assert!(!p.headers.contains(&pair("User-Agent", "Rustman/0.1")));
+        assert!(!p.headers.contains(&pair("User-Agent", USER_AGENT)));
     }
 
     #[test]
     fn encode_multipart_builds_expected_bytes() {
-        let fields = [pair("a", "1")];
+        let parts = [Part::Text {
+            name: "a".to_string(),
+            value: "1".to_string(),
+        }];
         assert_eq!(
-            encode_multipart(&fields, "B"),
-            b"--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--\r\n".to_vec()
+            encode_multipart(&parts, "B"),
+            Ok(b"--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--\r\n".to_vec())
         );
     }
 
@@ -846,7 +1148,10 @@ mod tests {
             method: Method::Post,
             url: "http://h/".to_string(),
             headers: vec![],
-            body: PreparedBody::Multipart(vec![pair("a", "1")]),
+            body: PreparedBody::Multipart(vec![Part::Text {
+                name: "a".to_string(),
+                value: "1".to_string(),
+            }]),
         };
         assert!(to_curl(&p).contains("--form 'a=1'"));
     }
@@ -861,7 +1166,7 @@ mod tests {
             headers: vec![],
             body: PreparedBody::Bytes(b"abc".to_vec()),
         };
-        let resp = execute(&p, &Settings::default()).expect("execute succeeds");
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
         assert_eq!(resp.status, 201);
         assert_eq!(resp.status_text, "Created");
         assert_eq!(resp.header("x-test"), Some("yes"));
@@ -880,7 +1185,7 @@ mod tests {
             headers: vec![],
             body: PreparedBody::Bytes(b"x".to_vec()),
         };
-        let resp = execute(&p, &Settings::default()).expect("execute succeeds");
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
         assert_eq!(resp.status, 200);
         let request = rx.recv().expect("captured request");
         assert!(request.starts_with("DELETE /item HTTP/1.1"));
@@ -896,7 +1201,7 @@ mod tests {
             headers: vec![],
             body: PreparedBody::None,
         };
-        let resp = execute(&p, &Settings::default()).expect("execute succeeds");
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
         assert_eq!(resp.status, 404);
     }
 
@@ -914,7 +1219,7 @@ mod tests {
             follow_redirects: false,
             ..Settings::default()
         };
-        let resp = execute(&p, &settings).expect("execute succeeds");
+        let resp = execute(&p, &settings, &[]).expect("execute succeeds");
         assert_eq!(resp.status, 302);
     }
 
@@ -930,7 +1235,7 @@ mod tests {
             ..Body::default()
         };
         let p = prepare(&r, &Auth::default(), &Vars::new()).expect("prepare succeeds");
-        let resp = execute(&p, &Settings::default()).expect("execute succeeds");
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
         assert_eq!(resp.status, 200);
         let request = rx.recv().expect("captured request");
         let content_types: Vec<&str> = request
@@ -954,7 +1259,500 @@ mod tests {
             headers: vec![],
             body: PreparedBody::None,
         };
-        let err = execute(&p, &Settings::default()).expect_err("execute fails");
+        let err = execute(&p, &Settings::default(), &[]).expect_err("execute fails");
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn prepare_form_data_file_and_text_parts() {
+        let mut r = req("http://h/");
+        r.body = Body {
+            kind: BodyKind::FormData,
+            form_data: vec![
+                KeyValue::new("a", "1"),
+                KeyValue {
+                    kind: FieldKind::File,
+                    ..KeyValue::new("doc", "{{dir}}/x.png")
+                },
+            ],
+            ..Body::default()
+        };
+        let v = vars(&[("dir", "/data")]);
+        let p = prepare(&r, &Auth::default(), &v).expect("prepare succeeds");
+        assert_eq!(
+            p.body,
+            PreparedBody::Multipart(vec![
+                Part::Text {
+                    name: "a".to_string(),
+                    value: "1".to_string()
+                },
+                Part::File {
+                    name: "doc".to_string(),
+                    path: "/data/x.png".to_string()
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn prepare_binary_body_sets_file_and_content_type() {
+        let mut r = req("http://h/");
+        r.body = Body {
+            kind: BodyKind::Binary,
+            binary_path: " {{dir}}/a.json ".to_string(),
+            ..Body::default()
+        };
+        let v = vars(&[("dir", "/data")]);
+        let p = prepare(&r, &Auth::default(), &v).expect("prepare succeeds");
+        assert_eq!(p.body, PreparedBody::File("/data/a.json".to_string()));
+        assert!(p
+            .headers
+            .contains(&pair("Content-Type", "application/json")));
+    }
+
+    #[test]
+    fn prepare_binary_body_keeps_user_content_type() {
+        let mut r = req("http://h/");
+        r.headers = vec![KeyValue::new("content-type", "text/plain")];
+        r.body = Body {
+            kind: BodyKind::Binary,
+            binary_path: "/data/a.json".to_string(),
+            ..Body::default()
+        };
+        let p = prepare(&r, &Auth::default(), &Vars::new()).expect("prepare succeeds");
+        assert_eq!(count_header(&p, "content-type"), 1);
+        assert!(p.headers.contains(&pair("content-type", "text/plain")));
+    }
+
+    #[test]
+    fn prepare_binary_body_empty_path_is_none() {
+        let mut r = req("http://h/");
+        r.body = Body {
+            kind: BodyKind::Binary,
+            binary_path: "   ".to_string(),
+            ..Body::default()
+        };
+        let p = prepare(&r, &Auth::default(), &Vars::new()).expect("prepare succeeds");
+        assert_eq!(p.body, PreparedBody::None);
+        assert_eq!(count_header(&p, "content-type"), 0);
+    }
+
+    #[test]
+    fn mime_for_path_by_extension() {
+        assert_eq!(mime_for_path("a.JSON"), "application/json");
+        assert_eq!(mime_for_path("a.xml"), "application/xml");
+        assert_eq!(mime_for_path("a.txt"), "text/plain");
+        assert_eq!(mime_for_path("a.html"), "text/html");
+        assert_eq!(mime_for_path("a.htm"), "text/html");
+        assert_eq!(mime_for_path("a.csv"), "text/csv");
+        assert_eq!(mime_for_path("a.js"), "text/javascript");
+        assert_eq!(mime_for_path("a.png"), "image/png");
+        assert_eq!(mime_for_path("a.jpg"), "image/jpeg");
+        assert_eq!(mime_for_path("a.JPEG"), "image/jpeg");
+        assert_eq!(mime_for_path("a.gif"), "image/gif");
+        assert_eq!(mime_for_path("a.webp"), "image/webp");
+        assert_eq!(mime_for_path("a.svg"), "image/svg+xml");
+        assert_eq!(mime_for_path("a.pdf"), "application/pdf");
+        assert_eq!(mime_for_path("a.zip"), "application/zip");
+        assert_eq!(mime_for_path("a.bin"), "application/octet-stream");
+        assert_eq!(mime_for_path("noext"), "application/octet-stream");
+        assert_eq!(
+            mime_for_path("C:\\dir.d\\noext"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn encode_multipart_file_part() {
+        let path = temp_file("a.txt", b"file-bytes");
+        let parts = [Part::File {
+            name: "up\"x".to_string(),
+            path: path.to_string_lossy().into_owned(),
+        }];
+        let encoded = encode_multipart(&parts, "B").expect("encode succeeds");
+        cleanup(&path);
+        assert_eq!(
+            text(encoded),
+            "--B\r\nContent-Disposition: form-data; name=\"up%22x\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfile-bytes\r\n--B--\r\n"
+        );
+    }
+
+    #[test]
+    fn encode_multipart_missing_file_is_error() {
+        let parts = [Part::File {
+            name: "f".to_string(),
+            path: "/definitely/not/here.txt".to_string(),
+        }];
+        let err = encode_multipart(&parts, "B").expect_err("encode fails");
+        assert!(err.starts_with("Cannot read file /definitely/not/here.txt: "));
+    }
+
+    #[test]
+    fn to_curl_file_part_and_binary_body() {
+        let multipart = prepared(
+            Method::Post,
+            "http://h/".to_string(),
+            PreparedBody::Multipart(vec![Part::File {
+                name: "doc".to_string(),
+                path: "/tmp/a b.png".to_string(),
+            }]),
+        );
+        assert!(to_curl(&multipart).contains("--form 'doc=@/tmp/a b.png'"));
+        let binary = prepared(
+            Method::Put,
+            "http://h/".to_string(),
+            PreparedBody::File("/tmp/a.bin".to_string()),
+        );
+        assert!(to_curl(&binary).ends_with("--data-binary '@/tmp/a.bin'"));
+    }
+
+    #[test]
+    fn execute_missing_file_fails_before_network() {
+        let (listener, port) = bind();
+        let p = prepared(
+            Method::Post,
+            format!("http://127.0.0.1:{port}/"),
+            PreparedBody::File("/definitely/not/here.bin".to_string()),
+        );
+        let err = execute(&p, &Settings::default(), &[]).expect_err("execute fails");
+        assert!(err.starts_with("Cannot read file /definitely/not/here.bin: "));
+        listener.set_nonblocking(true).expect("nonblocking");
+        assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn execute_binary_file_body_is_sent_byte_exact() {
+        let content: Vec<u8> = vec![0, 159, 146, 150, 255, 10, 13, 0, 1];
+        let path = temp_file("blob.bin", &content);
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![ok_response()]);
+        let p = prepared(
+            Method::Post,
+            format!("http://127.0.0.1:{port}/up"),
+            PreparedBody::File(path.to_string_lossy().into_owned()),
+        );
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        cleanup(&path);
+        assert_eq!(resp.status, 200);
+        let request = rx.recv().expect("captured request");
+        let head_end = request
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("head end")
+            + 4;
+        assert_eq!(&request[head_end..], content.as_slice());
+    }
+
+    #[test]
+    fn execute_multipart_sends_file_part() {
+        let path = temp_file("a.txt", b"hello file");
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![ok_response()]);
+        let p = prepared(
+            Method::Post,
+            format!("http://127.0.0.1:{port}/up"),
+            PreparedBody::Multipart(vec![Part::File {
+                name: "doc".to_string(),
+                path: path.to_string_lossy().into_owned(),
+            }]),
+        );
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        cleanup(&path);
+        assert_eq!(resp.status, 200);
+        let request = text(rx.recv().expect("captured request"));
+        assert!(request.contains("filename=\"a.txt\""));
+        assert!(request.contains("Content-Type: text/plain"));
+        assert!(request.contains("hello file"));
+    }
+
+    #[test]
+    fn execute_follows_redirect_and_applies_cookies() {
+        let (listener, port) = bind();
+        let rx = serve_script(
+            listener,
+            vec![
+                redirect("302", "/next", "Set-Cookie: sid=1; Path=/\r\n"),
+                ok_response(),
+            ],
+        );
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/start"),
+            PreparedBody::None,
+        );
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.redirects, 1);
+        assert_eq!(resp.set_cookies.len(), 1);
+        assert_eq!(resp.set_cookies[0].name, "sid");
+        assert_eq!(resp.set_cookies[0].value, "1");
+        assert!(resp.final_url.ends_with("/next"));
+        let first = text(rx.recv().expect("first request"));
+        let second = text(rx.recv().expect("second request"));
+        assert!(first.starts_with("GET /start HTTP/1.1"));
+        assert!(!first.to_ascii_lowercase().contains("cookie:"));
+        assert!(second.starts_with("GET /next HTTP/1.1"));
+        assert!(second.to_ascii_lowercase().contains("cookie: sid=1\r\n"));
+    }
+
+    #[test]
+    fn execute_303_after_post_becomes_get_without_body() {
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![redirect("303", "/next", ""), ok_response()]);
+        let mut p = prepared(
+            Method::Post,
+            format!("http://127.0.0.1:{port}/start"),
+            PreparedBody::Bytes(b"payload".to_vec()),
+        );
+        p.headers = vec![pair("Content-Type", "text/plain")];
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 200);
+        let _first = rx.recv().expect("first request");
+        let second = text(rx.recv().expect("second request"));
+        assert!(second.starts_with("GET /next HTTP/1.1"));
+        assert!(!second.contains("payload"));
+        assert!(!second.to_ascii_lowercase().contains("content-type:"));
+    }
+
+    #[test]
+    fn execute_307_after_post_keeps_method_and_body() {
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![redirect("307", "/next", ""), ok_response()]);
+        let p = prepared(
+            Method::Post,
+            format!("http://127.0.0.1:{port}/start"),
+            PreparedBody::Bytes(b"payload".to_vec()),
+        );
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 200);
+        let _first = rx.recv().expect("first request");
+        let second = text(rx.recv().expect("second request"));
+        assert!(second.starts_with("POST /next HTTP/1.1"));
+        assert!(second.ends_with("payload"));
+    }
+
+    #[test]
+    fn execute_cross_origin_redirect_drops_credentials() {
+        let (listener_a, port_a) = bind();
+        let (listener_b, port_b) = bind();
+        let rx_a = serve_script(
+            listener_a,
+            vec![redirect("302", &format!("http://127.0.0.1:{port_b}/x"), "")],
+        );
+        let rx_b = serve_script(listener_b, vec![ok_response()]);
+        let mut p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port_a}/start"),
+            PreparedBody::None,
+        );
+        p.headers = vec![
+            pair("Authorization", "Bearer secret"),
+            pair("Cookie", "x=9"),
+            pair("X-Keep", "yes"),
+        ];
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.redirects, 1);
+        let first = text(rx_a.recv().expect("first request")).to_ascii_lowercase();
+        assert!(first.contains("authorization: bearer secret"));
+        assert!(first.contains("cookie: x=9"));
+        let second = text(rx_b.recv().expect("second request")).to_ascii_lowercase();
+        assert!(second.starts_with("get /x http/1.1"));
+        assert!(!second.contains("authorization:"));
+        assert!(!second.contains("cookie:"));
+        assert!(second.contains("x-keep: yes"));
+    }
+
+    #[test]
+    fn execute_same_origin_redirect_keeps_authorization() {
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![redirect("302", "/next", ""), ok_response()]);
+        let mut p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/start"),
+            PreparedBody::None,
+        );
+        p.headers = vec![pair("Authorization", "Bearer secret")];
+        execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        let _first = rx.recv().expect("first request");
+        let second = text(rx.recv().expect("second request")).to_ascii_lowercase();
+        assert!(second.contains("authorization: bearer secret"));
+    }
+
+    #[test]
+    fn execute_without_following_returns_redirect_and_its_cookies() {
+        let (listener, port) = bind();
+        let _rx = serve_script(
+            listener,
+            vec![redirect("302", "/other", "Set-Cookie: a=b; Path=/\r\n")],
+        );
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/start"),
+            PreparedBody::None,
+        );
+        let settings = Settings {
+            follow_redirects: false,
+            ..Settings::default()
+        };
+        let resp = execute(&p, &settings, &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.redirects, 0);
+        assert_eq!(resp.set_cookies.len(), 1);
+        assert_eq!(resp.set_cookies[0].name, "a");
+        assert!(resp.final_url.ends_with("/start"));
+    }
+
+    #[test]
+    fn execute_redirect_without_location_is_returned() {
+        let (listener, port) = bind();
+        let _rx = serve_script(
+            listener,
+            vec![
+                "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            ],
+        );
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/start"),
+            PreparedBody::None,
+        );
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.redirects, 0);
+    }
+
+    #[test]
+    fn execute_endless_redirect_stops_after_ten() {
+        let (listener, port) = bind();
+        let _rx = serve_script(
+            listener,
+            (0..11).map(|_| redirect("302", "/loop", "")).collect(),
+        );
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/loop"),
+            PreparedBody::None,
+        );
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.redirects, 10);
+    }
+
+    #[test]
+    fn execute_sends_jar_cookies() {
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![ok_response()]);
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/"),
+            PreparedBody::None,
+        );
+        let jar = [jar_cookie("a", "1")];
+        execute(&p, &Settings::default(), &jar).expect("execute succeeds");
+        let request = text(rx.recv().expect("captured request")).to_ascii_lowercase();
+        assert!(request.contains("cookie: a=1\r\n"));
+    }
+
+    #[test]
+    fn execute_send_cookies_off_sends_no_cookie_header() {
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![ok_response()]);
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/"),
+            PreparedBody::None,
+        );
+        let settings = Settings {
+            send_cookies: false,
+            ..Settings::default()
+        };
+        let jar = [jar_cookie("a", "1")];
+        execute(&p, &settings, &jar).expect("execute succeeds");
+        let request = text(rx.recv().expect("captured request")).to_ascii_lowercase();
+        assert!(!request.contains("cookie:"));
+    }
+
+    #[test]
+    fn execute_explicit_cookie_header_is_extended_by_jar() {
+        let (listener, port) = bind();
+        let rx = serve_script(listener, vec![ok_response()]);
+        let mut p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/"),
+            PreparedBody::None,
+        );
+        p.headers = vec![pair("Cookie", "x=9")];
+        let jar = [jar_cookie("a", "1"), jar_cookie("x", "jar")];
+        execute(&p, &Settings::default(), &jar).expect("execute succeeds");
+        let request = text(rx.recv().expect("captured request")).to_ascii_lowercase();
+        assert!(request.contains("cookie: x=9; a=1\r\n"));
+    }
+
+    #[test]
+    fn to_curl_text_part_starting_with_at_or_lt_uses_form_string() {
+        let p = prepared(
+            Method::Post,
+            "http://h/".to_string(),
+            PreparedBody::Multipart(vec![
+                Part::Text {
+                    name: "a".to_string(),
+                    value: "@secret".to_string(),
+                },
+                Part::Text {
+                    name: "b".to_string(),
+                    value: "<file".to_string(),
+                },
+                Part::Text {
+                    name: "c".to_string(),
+                    value: "plain@".to_string(),
+                },
+            ]),
+        );
+        let curl = to_curl(&p);
+        assert!(curl.contains("--form-string 'a=@secret'"));
+        assert!(curl.contains("--form-string 'b=<file'"));
+        assert!(curl.contains("--form 'c=plain@'"));
+    }
+
+    #[test]
+    fn to_curl_file_path_with_separator_is_quoted() {
+        let p = prepared(
+            Method::Post,
+            "http://h/".to_string(),
+            PreparedBody::Multipart(vec![
+                Part::File {
+                    name: "a".to_string(),
+                    path: "/tmp/x;y\"z\\w.bin".to_string(),
+                },
+                Part::File {
+                    name: "b".to_string(),
+                    path: "/tmp/p,q.bin".to_string(),
+                },
+                Part::File {
+                    name: "c".to_string(),
+                    path: "/tmp/plain.bin".to_string(),
+                },
+            ]),
+        );
+        let curl = to_curl(&p);
+        assert!(curl.contains("--form 'a=@\"/tmp/x;y\\\"z\\\\w.bin\"'"));
+        assert!(curl.contains("--form 'b=@\"/tmp/p,q.bin\"'"));
+        assert!(curl.contains("--form 'c=@/tmp/plain.bin'"));
+    }
+
+    #[test]
+    fn execute_redirect_to_non_http_scheme_is_returned() {
+        let (listener, port) = bind();
+        let _rx = serve_script(listener, vec![redirect("302", "myapp://cb?code=1", "")]);
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/start"),
+            PreparedBody::None,
+        );
+        let resp = execute(&p, &Settings::default(), &[]).expect("execute succeeds");
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.redirects, 0);
+        assert_eq!(resp.header("location"), Some("myapp://cb?code=1"));
     }
 }

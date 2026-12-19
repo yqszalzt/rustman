@@ -105,6 +105,7 @@ pub fn sample_workspace() -> Workspace {
         settings: Settings::default(),
         open_tabs: Vec::new(),
         active_tab: None,
+        cookies: Vec::new(),
     }
 }
 

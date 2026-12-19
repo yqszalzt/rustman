@@ -17,8 +17,9 @@ pub use theme::{
 };
 pub use widgets::{
     accent_button, accent_button_sized, caption, card, checkbox, checkbox_at, danger_button,
-    elided, empty_state, ghost_button, human_duration, human_size, icon_text_button,
-    icon_text_button_width, input, method_badge, method_short, pill, radio, segmented, tab_bar,
+    elided, empty_state, file_label, ghost_button, human_duration, human_size, icon_text_button,
+    icon_text_button_width, input, method_badge, method_short, pick_file, pill, radio, segmented,
+    tab_bar,
 };
 
 #[cfg(test)]

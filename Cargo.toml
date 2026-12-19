@@ -29,6 +29,8 @@ rustman-sidebar = { path = "crates/sidebar" }
 rustman-editor = { path = "crates/editor" }
 rustman-response = { path = "crates/response" }
 rustman-panels = { path = "crates/panels" }
+rustman-cookies = { path = "crates/cookies" }
+rustman-curl = { path = "crates/curl" }
 
 [package]
 name = "rustman"
@@ -51,6 +53,12 @@ rustman-sidebar.workspace = true
 rustman-editor.workspace = true
 rustman-response.workspace = true
 rustman-panels.workspace = true
+rustman-cookies.workspace = true
+rustman-curl.workspace = true
+
+# Embeds assets/icon.ico into rustman.exe (build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 # Headless screenshots of the UI (src/app/screenshots.rs).

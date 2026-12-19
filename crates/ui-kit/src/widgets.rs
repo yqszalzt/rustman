@@ -531,6 +531,24 @@ pub fn human_duration(ms: u64) -> String {
     }
 }
 
+/// Native open-file dialog. Returns the chosen path, or None when the dialog was cancelled.
+pub fn pick_file(title: &str) -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .pick_file()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Last segment of a path, split on both `/` and `\`: "C:\\x\\y.txt" → "y.txt".
+/// Trailing separators are ignored ("/a/b/" → "b").
+pub fn file_label(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +561,14 @@ mod tests {
         assert_eq!(human_duration(850), "850 ms");
         assert_eq!(human_duration(1240), "1.24 s");
         assert_eq!(method_short(Method::Delete), "DEL");
+    }
+
+    #[test]
+    fn file_labels_keep_the_last_segment() {
+        assert_eq!(file_label("/a/b/c.png"), "c.png");
+        assert_eq!(file_label("C:\\x\\y.txt"), "y.txt");
+        assert_eq!(file_label(""), "");
+        assert_eq!(file_label("/a/b/"), "b");
     }
 
     #[test]

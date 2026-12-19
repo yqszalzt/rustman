@@ -24,7 +24,7 @@ fn sample_app(name: &str) -> App {
     let path = std::env::temp_dir()
         .join(format!("rustman-shots-{}-{name}", std::process::id()))
         .join("workspace.json");
-    App::with_workspace(rustman_store::sample::sample_workspace(), path)
+    App::with_workspace(rustman_store::sample::sample_workspace(), path, Vec::new())
 }
 
 /// Id of the first request whose name contains `name`.
@@ -55,6 +55,7 @@ fn json_response() -> ResponseData {
         body: body.as_bytes().to_vec(),
         elapsed_ms: 238,
         final_url: "https://httpbin.org/post".into(),
+        ..ResponseData::default()
     }
 }
 

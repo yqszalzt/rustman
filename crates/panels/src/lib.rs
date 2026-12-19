@@ -1,15 +1,20 @@
-//! Folder settings, environments and settings windows.
+//! Folder settings, environments, settings, cookie manager and cURL import windows.
+
+pub mod cookies;
 
 use egui::{
     vec2, Align, DragValue, Frame, Grid, Id, Layout, Margin, Modal, RichText, ScrollArea, Sense,
     Sides, TextEdit, TextStyle, Window,
 };
-use rustman_core::{new_id, Environment, Folder, NodeId, Settings};
+use rustman_core::{new_id, Environment, Folder, NodeId, PaneLayout, Settings};
+use rustman_curl::{parse_curl, ParsedCurl};
 use rustman_ui_kit::{
     accent_button, auth_editor, caption, checkbox, danger_button, empty_state, ghost_button, icon,
     input, kv_table, muted, pal, pill, readable, segmented, tab_bar, Icon, KvOptions, DANGER,
     SUCCESS, WARNING,
 };
+
+pub use cookies::{cookies_window, parse_expires_input, CookieWindowState};
 
 const ENV_WINDOW_SIZE: egui::Vec2 = vec2(760.0, 440.0);
 const ENV_LIST_WIDTH: f32 = 200.0;
@@ -380,10 +385,110 @@ pub fn settings_window(ctx: &egui::Context, open: &mut bool, settings: &mut Sett
                     ];
                     changed |= segmented(ui, &mut settings.dark_mode, &themes);
                     ui.end_row();
+
+                    ui.label("Cookies");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            changed |= checkbox(ui, &mut settings.send_cookies).changed();
+                            ui.label("Send cookies from the jar");
+                        });
+                        ui.horizontal(|ui| {
+                            changed |= checkbox(ui, &mut settings.store_cookies).changed();
+                            ui.label("Save cookies from responses");
+                        });
+                    });
+                    ui.end_row();
+
+                    ui.label("History");
+                    ui.horizontal(|ui| {
+                        changed |= checkbox(ui, &mut settings.save_history).changed();
+                        ui.label("Save sent requests");
+                    });
+                    ui.end_row();
+
+                    ui.label("Layout");
+                    let layouts = [
+                        (PaneLayout::Stacked, Some(Icon::Rows), "Stacked"),
+                        (PaneLayout::SideBySide, Some(Icon::Columns), "Side by side"),
+                    ];
+                    changed |= segmented(ui, &mut settings.layout, &layouts);
+                    ui.end_row();
+
+                    ui.label("Zoom");
+                    changed |= ui
+                        .add(
+                            DragValue::new(&mut settings.zoom_percent)
+                                .range(50..=200)
+                                .speed(10.0)
+                                .suffix(" %"),
+                        )
+                        .changed();
+                    ui.end_row();
                 });
             ui.allocate_exact_size(vec2(360.0, 0.0), Sense::hover());
         });
     changed
+}
+
+#[derive(Default)]
+pub struct CurlImportState {
+    pub open: bool,
+    text: String,
+    error: Option<String>,
+}
+
+/// Clears the parse error once the pasted text changes, so the message always matches the text.
+fn after_curl_text_edit(state: &mut CurlImportState, changed: bool) {
+    if changed {
+        state.error = None;
+    }
+}
+
+/// "Import cURL" modal. Returns the parsed request when the user imports a valid command;
+/// an invalid command keeps the window open and shows the error.
+pub fn curl_import_window(ctx: &egui::Context, state: &mut CurlImportState) -> Option<ParsedCurl> {
+    if !state.open {
+        return None;
+    }
+    let answer = Modal::new(Id::new("rustman_curl_import")).show(ctx, |ui| {
+        ui.set_width(520.0);
+        ui.label(RichText::new("Import cURL").strong().size(16.0));
+        ui.add_space(8.0);
+        let text = ui.add(
+            TextEdit::multiline(&mut state.text)
+                .font(TextStyle::Monospace)
+                .desired_rows(10)
+                .desired_width(f32::INFINITY)
+                .hint_text("Paste a curl command"),
+        );
+        after_curl_text_edit(state, text.changed());
+        if let Some(error) = &state.error {
+            ui.label(RichText::new(error).color(readable(ui, DANGER)));
+        }
+        ui.add_space(10.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let import = accent_button(ui, "Import").clicked();
+            let cancel = ui.button("Cancel").clicked();
+            (cancel, import)
+        })
+        .inner
+    });
+    let (cancel, import) = answer.inner;
+    if import {
+        match parse_curl(&state.text) {
+            Ok(parsed) => {
+                state.open = false;
+                state.text.clear();
+                state.error = None;
+                return Some(parsed);
+            }
+            Err(error) => state.error = Some(error),
+        }
+    } else if cancel || answer.should_close() {
+        state.open = false;
+        state.error = None;
+    }
+    None
 }
 
 /// Frameless button with red text for destructive actions that still ask for confirmation.
@@ -605,5 +710,48 @@ mod tests {
         }
         assert!(!changed);
         assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn curl_import_window_closed_returns_none() {
+        let ctx = egui::Context::default();
+        let mut state = CurlImportState::default();
+        let mut parsed = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            parsed = curl_import_window(ui.ctx(), &mut state);
+        });
+        assert!(parsed.is_none());
+        assert!(!state.open);
+    }
+
+    #[test]
+    fn curl_import_error_clears_only_when_text_changes() {
+        let mut state = CurlImportState {
+            open: true,
+            error: Some("No URL in the curl command".to_string()),
+            ..CurlImportState::default()
+        };
+        after_curl_text_edit(&mut state, false);
+        assert_eq!(state.error.as_deref(), Some("No URL in the curl command"));
+        after_curl_text_edit(&mut state, true);
+        assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn curl_import_window_open_headless_keeps_state() {
+        let ctx = egui::Context::default();
+        let mut state = CurlImportState {
+            open: true,
+            ..CurlImportState::default()
+        };
+        let mut parsed = None;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                parsed = curl_import_window(ui.ctx(), &mut state);
+            });
+        }
+        assert!(parsed.is_none());
+        assert!(state.open);
+        assert_eq!(state.error, None);
     }
 }

@@ -9,3 +9,4 @@ license.workspace = true
 egui.workspace = true
 rustman-core.workspace = true
 rustman-ui-kit.workspace = true
+rustman-cookies.workspace = true

@@ -3,17 +3,18 @@
 use std::hash::Hash;
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Id, Margin, Rect, ScrollArea, Sense,
-    Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui,
+    pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, Frame, Id, Margin, Rect,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui, UiBuilder,
 };
-use rustman_core::KeyValue;
+use rustman_core::{FieldKind, KeyValue};
 
 use crate::icons::{paint_icon_button, Icon};
 use crate::theme::{pal, ACCENT};
-use crate::widgets::checkbox_at;
+use crate::widgets::{checkbox_at, elided, file_label, pick_file};
 
 const CHECK_W: f32 = 28.0;
 const DELETE_W: f32 = 28.0;
+const KIND_W: f32 = 64.0;
 const MIN_KEY_W: f32 = 90.0;
 const MIN_VALUE_W: f32 = 120.0;
 /// The description column is only shown when key and value keep at least these widths.
@@ -27,6 +28,8 @@ pub struct KvOptions {
     pub key_hint: &'static str,
     pub value_hint: &'static str,
     pub show_description: bool,
+    /// Form-data tables: rows can switch between text and file values.
+    pub allow_files: bool,
 }
 
 impl Default for KvOptions {
@@ -35,15 +38,18 @@ impl Default for KvOptions {
             key_hint: "Key",
             value_hint: "Value",
             show_description: false,
+            allow_files: false,
         }
     }
 }
 
-/// Column widths of a key/value table row: enabled | key | value | (description) | delete.
+/// Column widths of a key/value table row: enabled | key | (kind) | value | (description) | delete.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KvColumns {
     pub check: f32,
     pub key: f32,
+    /// `None` unless the table allows files.
+    pub kind: Option<f32>,
     pub value: f32,
     /// `None` when the description column is hidden.
     pub description: Option<f32>,
@@ -58,17 +64,23 @@ impl KvColumns {
 
     /// Width of a whole row. Wider than the available width when the table has to scroll.
     pub fn total(&self) -> f32 {
-        self.fixed() + self.key + self.value + self.description.unwrap_or(0.0)
+        self.fixed()
+            + self.key
+            + self.kind.unwrap_or(0.0)
+            + self.value
+            + self.description.unwrap_or(0.0)
     }
 }
 
 /// Splits `total` points between the columns.
 ///
-/// Key and value always fill the row together. The description column appears only when it
-/// leaves the key at least 140 and the value at least 180 points. Key and value never get
-/// narrower than 90 and 120 points: below that the row is wider than `total` and scrolls.
-pub fn kv_columns(total: f32, show_description: bool) -> KvColumns {
-    let free = total - CHECK_W - DELETE_W;
+/// Key and value always fill the row together. With `allow_files` the kind column takes 64
+/// points before the key/value split. The description column appears only when it leaves the
+/// key at least 140 and the value at least 180 points. Key and value never get narrower than
+/// 90 and 120 points: below that the row is wider than `total` and scrolls.
+pub fn kv_columns(total: f32, show_description: bool, allow_files: bool) -> KvColumns {
+    let kind = allow_files.then_some(KIND_W);
+    let free = total - CHECK_W - DELETE_W - kind.unwrap_or(0.0);
     if show_description {
         let key = (free * 0.25).floor();
         let value = (free * 0.40).floor();
@@ -76,6 +88,7 @@ pub fn kv_columns(total: f32, show_description: bool) -> KvColumns {
             return KvColumns {
                 check: CHECK_W,
                 key,
+                kind,
                 value,
                 description: Some(free - key - value),
                 delete: DELETE_W,
@@ -87,6 +100,7 @@ pub fn kv_columns(total: f32, show_description: bool) -> KvColumns {
     KvColumns {
         check: CHECK_W,
         key,
+        kind,
         value,
         description: None,
         delete: DELETE_W,
@@ -98,8 +112,9 @@ fn cell_id(table: Id, column: &'static str, row: usize) -> Id {
     table.with((column, row))
 }
 
-/// Columns: enabled | key | value | (description) | delete.
-/// A trailing empty row turns into a real row as soon as something is typed in it.
+/// Columns: enabled | key | (kind) | value | (description) | delete.
+/// A trailing empty row turns into a real row as soon as something is typed in it, or as soon
+/// as its kind is set to file.
 /// The description column is hidden (its data is kept) when the table is narrow, and the
 /// table scrolls horizontally when even key and value do not fit.
 /// Returns true when anything changed.
@@ -116,7 +131,7 @@ pub fn kv_table(
     } else {
         640.0
     };
-    let cols = kv_columns(available.floor(), opts.show_description);
+    let cols = kv_columns(available.floor(), opts.show_description, opts.allow_files);
     let mut changed = false;
     let mut remove = None;
 
@@ -129,7 +144,8 @@ pub fn kv_table(
             let line = Stroke::new(1.0, p.border);
             let width = cols.total();
             let key_x = cols.check;
-            let value_x = key_x + cols.key;
+            let kind_x = key_x + cols.key;
+            let value_x = kind_x + cols.kind.unwrap_or(0.0);
             let desc_x = value_x + cols.value;
 
             let (header, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
@@ -191,14 +207,34 @@ pub fn kv_table(
                     hint(opts.key_hint),
                     color,
                 );
-                changed |= text_cell(
-                    ui,
-                    cell(value_x, cols.value),
-                    cell_id(id, "value", i),
-                    &mut row.value,
-                    hint(opts.value_hint),
-                    color,
-                );
+                if let Some(kind_w) = cols.kind {
+                    changed |= kind_cell(
+                        ui,
+                        cell(kind_x, kind_w),
+                        cell_id(id, "kind", i),
+                        &mut row.kind,
+                    );
+                }
+                let value_rect = cell(value_x, cols.value);
+                let file_row = opts.allow_files && row.kind == FieldKind::File;
+                changed |= if file_row {
+                    file_cell(
+                        ui,
+                        value_rect,
+                        cell_id(id, "file", i),
+                        &mut row.value,
+                        color,
+                    )
+                } else {
+                    text_cell(
+                        ui,
+                        value_rect,
+                        cell_id(id, "value", i),
+                        &mut row.value,
+                        hint(opts.value_hint),
+                        color,
+                    )
+                };
                 if let Some(desc_w) = cols.description {
                     changed |= text_cell(
                         ui,
@@ -219,7 +255,7 @@ pub fn kv_table(
                     }
                 }
 
-                if placeholder && !scratch.is_blank() {
+                if placeholder && (!scratch.is_blank() || !scratch.kind.is_text()) {
                     rows.push(scratch);
                 }
             }
@@ -227,6 +263,9 @@ pub fn kv_table(
             let bottom = ui.min_rect().bottom();
             let left = header.left();
             let mut separators = vec![value_x];
+            if cols.kind.is_some() {
+                separators.push(kind_x);
+            }
             if cols.description.is_some() {
                 separators.push(desc_x);
             }
@@ -308,6 +347,86 @@ fn text_cell(
     changed
 }
 
+fn kind_label(kind: FieldKind) -> &'static str {
+    match kind {
+        FieldKind::Text => "Text",
+        FieldKind::File => "File",
+    }
+}
+
+/// Kind cell: a compact combo box switching a row between text and file. The combo box derives
+/// its own id, so the cell rectangle is also registered under `id`. Returns true when the kind
+/// changed.
+fn kind_cell(ui: &mut Ui, rect: Rect, id: Id, kind: &mut FieldKind) -> bool {
+    ui.interact(rect, id, Sense::hover());
+    let inner = rect.shrink2(vec2(4.0, 2.0));
+    let mut changed = false;
+    ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+        ComboBox::from_id_salt(id)
+            .width(inner.width())
+            .selected_text(kind_label(*kind))
+            .show_ui(ui, |ui| {
+                for option in [FieldKind::Text, FieldKind::File] {
+                    if ui
+                        .selectable_value(kind, option, kind_label(option))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
+}
+
+/// Value cell of a file row: the file name (full path in the tooltip) and a button that picks
+/// a file. Returns true when a file was picked.
+fn file_cell(ui: &mut Ui, rect: Rect, id: Id, path: &mut String, color: Color32) -> bool {
+    let p = pal(ui);
+    let label = Rect::from_min_max(rect.min, pos2(rect.right() - DELETE_W, rect.bottom()));
+    let button = Rect::from_min_size(
+        pos2(rect.right() - DELETE_W, rect.top()),
+        vec2(DELETE_W, rect.height()),
+    )
+    .shrink(3.0);
+
+    let (text, text_color) = if path.is_empty() {
+        ("Select file…".to_owned(), p.muted)
+    } else {
+        (file_label(path), color)
+    };
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = elided(
+        ui,
+        &text,
+        font,
+        text_color,
+        label.width() - 2.0 * f32::from(CELL_PAD),
+    );
+    let label_resp = ui.interact(label, id, Sense::hover());
+    if !path.is_empty() {
+        label_resp.on_hover_text(path.as_str());
+    }
+    if ui.is_rect_visible(rect) {
+        let pos = pos2(
+            label.left() + f32::from(CELL_PAD),
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, text_color);
+    }
+
+    let resp = ui.interact(button, id.with("pick"), Sense::click());
+    paint_icon_button(ui, button, &resp, Icon::Upload, 13.0);
+    let mut changed = false;
+    if resp.on_hover_text("Select file").clicked() {
+        if let Some(picked) = pick_file("Select file") {
+            *path = picked;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Number of enabled rows with a non-blank key.
 pub fn count_active(rows: &[KeyValue]) -> usize {
     rows.iter().filter(|r| r.is_active()).count()
@@ -355,7 +474,7 @@ mod tests {
 
     #[test]
     fn columns_wide_with_description() {
-        let cols = kv_columns(1000.0, true);
+        let cols = kv_columns(1000.0, true, false);
         assert!(cols.description.is_some());
         assert!(cols.key >= 140.0);
         assert!(cols.value >= 180.0);
@@ -364,7 +483,7 @@ mod tests {
 
     #[test]
     fn columns_medium_hide_description_and_fill_the_row() {
-        let cols = kv_columns(500.0, true);
+        let cols = kv_columns(500.0, true, false);
         assert_eq!(cols.description, None);
         assert_eq!(cols.key + cols.value + cols.fixed(), 500.0);
         assert_eq!(cols.total(), 500.0);
@@ -372,7 +491,7 @@ mod tests {
 
     #[test]
     fn columns_narrow_keep_usable_widths() {
-        let cols = kv_columns(370.0, false);
+        let cols = kv_columns(370.0, false, false);
         assert!(cols.key >= 90.0);
         assert!(cols.value >= 120.0);
         assert_eq!(cols.total(), 370.0);
@@ -380,7 +499,7 @@ mod tests {
 
     #[test]
     fn columns_tiny_stop_at_minimum_widths() {
-        let cols = kv_columns(200.0, false);
+        let cols = kv_columns(200.0, false, false);
         assert_eq!(cols.key, 90.0);
         assert_eq!(cols.value, 120.0);
         assert!(cols.total() > 200.0);
@@ -388,8 +507,47 @@ mod tests {
 
     #[test]
     fn description_threshold_is_near_640() {
-        assert_eq!(kv_columns(600.0, true).description, None);
-        assert!(kv_columns(640.0, true).description.is_some());
+        assert_eq!(kv_columns(600.0, true, false).description, None);
+        assert!(kv_columns(640.0, true, false).description.is_some());
+    }
+
+    #[test]
+    fn kind_column_takes_64_points_before_the_key_value_split() {
+        let cols = kv_columns(500.0, false, true);
+        assert_eq!(cols.kind, Some(64.0));
+        assert_eq!(cols.key + cols.value + 64.0 + cols.fixed(), 500.0);
+        assert_eq!(cols.total(), 500.0);
+    }
+
+    #[test]
+    fn no_kind_column_without_files() {
+        assert_eq!(kv_columns(500.0, false, false).kind, None);
+    }
+
+    #[test]
+    fn file_rows_get_a_kind_cell() {
+        let ctx = egui::Context::default();
+        let mut rows = vec![KeyValue {
+            kind: FieldKind::File,
+            ..KeyValue::new("upload", "/tmp/a.png")
+        }];
+        let mut table = Id::NULL;
+        for _ in 0..3 {
+            let _ = ctx.run_ui(big_screen(), |ui| {
+                let rect = Rect::from_min_size(pos2(8.0, 8.0), vec2(700.0, 600.0));
+                ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                    table = ui.make_persistent_id("files");
+                    let opts = KvOptions {
+                        allow_files: true,
+                        ..KvOptions::default()
+                    };
+                    kv_table(ui, "files", &mut rows, &opts);
+                });
+            });
+        }
+        assert!(ctx.read_response(cell_id(table, "kind", 0)).is_some());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "/tmp/a.png");
     }
 
     #[test]

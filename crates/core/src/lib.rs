@@ -4,3 +4,4 @@ pub mod json;
 pub mod model;
 
 pub use model::*;
+pub use serde_json;

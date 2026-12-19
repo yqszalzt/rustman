@@ -1,8 +1,8 @@
 //! Postman Collection v2.1 import and export.
 
 use rustman_core::{
-    new_id, ApiKeyLocation, Auth, AuthKind, Body, BodyKind, Folder, KeyValue, Method, Node,
-    RawLang, RequestData, RequestItem,
+    new_id, ApiKeyLocation, Auth, AuthKind, Body, BodyKind, ExtractSource, Extraction, FieldKind,
+    Folder, KeyValue, Method, Node, RawLang, RequestData, RequestItem,
 };
 use serde_json::{json, Map, Value};
 
@@ -75,6 +75,7 @@ fn kv_entry(item: &Value) -> KeyValue {
         key: item.get("key").map(text).unwrap_or_default(),
         value: item.get("value").map(text).unwrap_or_default(),
         description: description(item),
+        kind: FieldKind::Text,
     }
 }
 
@@ -90,14 +91,35 @@ fn kv_list(value: Option<&Value>) -> Vec<KeyValue> {
     }
 }
 
-/// Form rows, skipping file rows (files cannot be stored).
+/// File source of a file row or file body: a string, the first element of an array, else "".
+fn src_of(holder: &Value) -> String {
+    match holder.get("src") {
+        Some(Value::String(src)) => src.clone(),
+        Some(Value::Array(items)) => items
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+fn form_row(row: &Value) -> KeyValue {
+    if str_field(row, "type") == Some("file") {
+        KeyValue {
+            kind: FieldKind::File,
+            value: src_of(row),
+            ..kv_entry(row)
+        }
+    } else {
+        kv_entry(row)
+    }
+}
+
+/// Form rows. File rows keep their source path as the value.
 fn form_rows(value: Option<&Value>) -> Vec<KeyValue> {
     match value {
-        Some(Value::Array(rows)) => rows
-            .iter()
-            .filter(|row| str_field(row, "type") != Some("file"))
-            .map(kv_entry)
-            .collect(),
+        Some(Value::Array(rows)) => rows.iter().map(form_row).collect(),
         other => kv_list(other),
     }
 }
@@ -276,6 +298,11 @@ fn import_body(body: &Value) -> Body {
             raw_lang: RawLang::Json,
             ..Body::default()
         },
+        Some("file") => Body {
+            kind: BodyKind::Binary,
+            binary_path: body.get("file").map(src_of).unwrap_or_default(),
+            ..Body::default()
+        },
         _ => Body::default(),
     }
 }
@@ -298,10 +325,203 @@ fn import_request(request: &Value) -> Option<RequestData> {
                 headers: kv_list(request.get("header")),
                 auth: request.get("auth").map(map_auth).unwrap_or_default(),
                 body: request.get("body").map(import_body).unwrap_or_default(),
+                extract: Vec::new(),
             })
         }
         _ => None,
     }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Leading single- or double-quoted string, unescaped (`\` takes the next char literally),
+/// and the rest of the input after the closing quote.
+fn quoted(s: &str) -> Option<(String, &str)> {
+    let quote = s.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let body = &s[1..];
+    let mut value = String::new();
+    let mut chars = body.char_indices();
+    while let Some((index, c)) = chars.next() {
+        if c == '\\' {
+            let (_, escaped) = chars.next()?;
+            value.push(escaped);
+        } else if c == quote {
+            return Some((value, &body[index + 1..]));
+        } else {
+            value.push(c);
+        }
+    }
+    None
+}
+
+/// Escapes `\` and `"` for a double-quoted script argument.
+fn escape_arg(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+const SETTERS: [&str; 4] = [
+    "pm.environment.set(",
+    "pm.collectionVariables.set(",
+    "pm.globals.set(",
+    "postman.setEnvironmentVariable(",
+];
+
+/// Name and expression of a supported variable-setting call.
+fn set_args(line: &str) -> Option<(String, &str)> {
+    let args = SETTERS
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))?;
+    let args = args.strip_suffix(')')?;
+    let (name, rest) = quoted(args.trim_start())?;
+    let expr = rest.trim_start().strip_prefix(',')?.trim();
+    Some((name, expr))
+}
+
+/// Name of `var|let|const <alias> = pm.response.json()` (or `JSON.parse(responseBody)`).
+fn alias_name(line: &str) -> Option<&str> {
+    let rest = ["var ", "let ", "const "]
+        .iter()
+        .find_map(|keyword| line.strip_prefix(keyword))?;
+    let (name, rhs) = rest.split_once('=')?;
+    let name = name.trim();
+    let json = matches!(
+        rhs.trim(),
+        "pm.response.json()" | "JSON.parse(responseBody)"
+    );
+    (json && !name.is_empty() && name.chars().all(is_ident_char)).then_some(name)
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Remainder after one `[n]`, `["key"]` or `['key']` segment at the start of `s`.
+fn bracket_rest(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('[')?;
+    let after = match inner.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let body = &inner[1..];
+            let end = body.find(quote)?;
+            &body[end + 1..]
+        }
+        _ => {
+            let end = inner.find(|c: char| !c.is_ascii_digit())?;
+            if end == 0 {
+                return None;
+            }
+            &inner[end..]
+        }
+    };
+    after.strip_prefix(']')
+}
+
+/// Path after `pm.response.json()` or a JSON alias, without the leading dot: "" for none.
+/// Only `.name`, `[n]`, `["key"]` and `['key']` segments are accepted; anything else is None.
+fn json_path(suffix: &str) -> Option<String> {
+    if suffix.is_empty() {
+        return Some(String::new());
+    }
+    if !suffix.starts_with(['.', '[']) {
+        return None;
+    }
+    let mut rest = suffix;
+    while !rest.is_empty() {
+        rest = match rest.strip_prefix('.') {
+            Some(after) => {
+                let end = after
+                    .find(|c: char| !is_name_char(c))
+                    .unwrap_or(after.len());
+                if end == 0 {
+                    return None;
+                }
+                &after[end..]
+            }
+            None => bracket_rest(rest)?,
+        };
+    }
+    Some(suffix.strip_prefix('.').unwrap_or(suffix).to_string())
+}
+
+/// Name argument of `get("name")`.
+fn call_name(args: &str) -> Option<String> {
+    let (name, rest) = quoted(args)?;
+    (rest == ")").then_some(name)
+}
+
+/// Source and path of a supported response expression.
+fn expression_source(expr: &str, aliases: &[String]) -> Option<(ExtractSource, String)> {
+    if let Some(suffix) = expr.strip_prefix("pm.response.json()") {
+        return json_path(suffix).map(|path| (ExtractSource::JsonBody, path));
+    }
+    if let Some(args) = expr.strip_prefix("pm.response.headers.get(") {
+        return call_name(args).map(|name| (ExtractSource::Header, name));
+    }
+    if let Some(args) = expr.strip_prefix("pm.cookies.get(") {
+        return call_name(args).map(|name| (ExtractSource::Cookie, name));
+    }
+    if expr == "pm.response.code" || expr == "responseCode.code" {
+        return Some((ExtractSource::Status, String::new()));
+    }
+    let end = expr.find(|c: char| !is_ident_char(c)).unwrap_or(expr.len());
+    if end == 0 {
+        return None;
+    }
+    let (alias, suffix) = expr.split_at(end);
+    if aliases.iter().any(|known| known == alias) {
+        return json_path(suffix).map(|path| (ExtractSource::JsonBody, path));
+    }
+    None
+}
+
+fn script_lines(exec: &Value) -> Vec<String> {
+    match exec {
+        Value::Array(lines) => lines.iter().map(text).collect(),
+        Value::String(script) => script.lines().map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Lines of the `test` event of a request item.
+fn test_script(events: Option<&Value>) -> Vec<String> {
+    let Some(Value::Array(events)) = events else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .find(|event| str_field(event, "listen") == Some("test"))
+        .and_then(|event| event.get("script"))
+        .and_then(|script| script.get("exec"))
+        .map(script_lines)
+        .unwrap_or_default()
+}
+
+/// Extraction rules recognised in the `test` script; other lines are ignored.
+fn import_extractions(events: Option<&Value>) -> Vec<Extraction> {
+    let mut aliases: Vec<String> = Vec::new();
+    let mut rules = Vec::new();
+    for raw in test_script(events) {
+        let line = raw.trim();
+        let line = line.strip_suffix(';').unwrap_or(line).trim_end();
+        if let Some(alias) = alias_name(line) {
+            aliases.push(alias.to_string());
+            continue;
+        }
+        let Some((variable, expr)) = set_args(line) else {
+            continue;
+        };
+        let Some((source, path)) = expression_source(expr, &aliases) else {
+            continue;
+        };
+        rules.push(Extraction {
+            variable,
+            source,
+            path,
+            ..Extraction::default()
+        });
+    }
+    rules
 }
 
 fn import_node(item: &Value) -> Option<Node> {
@@ -316,7 +536,8 @@ fn import_node(item: &Value) -> Option<Node> {
             expanded: false,
         }));
     }
-    let request = import_request(item.get("request")?)?;
+    let mut request = import_request(item.get("request")?)?;
+    request.extract = import_extractions(item.get("event"));
     Some(Node::Request(RequestItem {
         id: new_id(),
         name,
@@ -341,16 +562,23 @@ fn export_kvs(rows: &[KeyValue]) -> Value {
     Value::Array(rows.iter().map(|kv| Value::Object(kv_map(kv))).collect())
 }
 
+fn export_form_row(kv: &KeyValue) -> Value {
+    let mut map = kv_map(kv);
+    match kv.kind {
+        FieldKind::Text => {
+            map.insert("type".into(), "text".into());
+        }
+        FieldKind::File => {
+            map.remove("value");
+            map.insert("type".into(), "file".into());
+            map.insert("src".into(), Value::from(kv.value.as_str()));
+        }
+    }
+    Value::Object(map)
+}
+
 fn export_form_data(rows: &[KeyValue]) -> Value {
-    Value::Array(
-        rows.iter()
-            .map(|kv| {
-                let mut map = kv_map(kv);
-                map.insert("type".into(), "text".into());
-                Value::Object(map)
-            })
-            .collect(),
-    )
+    Value::Array(rows.iter().map(export_form_row).collect())
 }
 
 fn auth_param(key: &str, value: &str) -> Value {
@@ -421,6 +649,10 @@ fn export_body(body: &Body) -> Option<Value> {
             "mode": "formdata",
             "formdata": export_form_data(&body.form_data),
         })),
+        BodyKind::Binary => Some(json!({
+            "mode": "file",
+            "file": {"src": body.binary_path},
+        })),
     }
 }
 
@@ -443,6 +675,44 @@ fn export_items(items: &[Node]) -> Value {
     Value::Array(items.iter().map(export_node).collect())
 }
 
+fn export_rule_line(rule: &Extraction) -> String {
+    let expr = match rule.source {
+        ExtractSource::JsonBody => {
+            let path = rule.path.as_str();
+            if path.is_empty() {
+                "pm.response.json()".to_string()
+            } else if path.starts_with('[') {
+                format!("pm.response.json(){path}")
+            } else {
+                format!("pm.response.json().{path}")
+            }
+        }
+        ExtractSource::Header => format!("pm.response.headers.get(\"{}\")", escape_arg(&rule.path)),
+        ExtractSource::Cookie => format!("pm.cookies.get(\"{}\")", escape_arg(&rule.path)),
+        ExtractSource::Status => "pm.response.code".to_string(),
+    };
+    format!(
+        "pm.environment.set(\"{}\", {expr});",
+        escape_arg(&rule.variable)
+    )
+}
+
+/// One `test` event with a line per enabled rule that has a variable; None when there is none.
+fn export_test_events(rules: &[Extraction]) -> Option<Value> {
+    let lines: Vec<String> = rules
+        .iter()
+        .filter(|rule| rule.enabled && !rule.variable.trim().is_empty())
+        .map(export_rule_line)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(Value::Array(vec![json!({
+        "listen": "test",
+        "script": {"type": "text/javascript", "exec": lines},
+    })]))
+}
+
 fn export_node(node: &Node) -> Value {
     match node {
         Node::Folder(folder) => {
@@ -452,9 +722,14 @@ fn export_node(node: &Node) -> Value {
             set_auth(&mut map, &folder.auth);
             Value::Object(map)
         }
-        Node::Request(item) => json!({
-            "name": item.name,
-            "request": export_request(&item.request),
-        }),
+        Node::Request(item) => {
+            let mut map = Map::new();
+            map.insert("name".into(), Value::from(item.name.as_str()));
+            map.insert("request".into(), export_request(&item.request));
+            if let Some(events) = export_test_events(&item.request.extract) {
+                map.insert("event".into(), events);
+            }
+            Value::Object(map)
+        }
     }
 }

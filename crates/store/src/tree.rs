@@ -229,6 +229,81 @@ fn shift<T>(list: &mut Vec<T>, pos: usize, delta: i32) -> bool {
     true
 }
 
+/// Moves `id` into `parent` (None = top level) at drop slot `index` (0..=len, counted before removal).
+pub fn move_to(cols: &mut Vec<Folder>, id: NodeId, parent: Option<NodeId>, index: usize) -> bool {
+    match parent {
+        None => move_collection(cols, id, index),
+        Some(target) => move_node(cols, id, target, index),
+    }
+}
+
+fn move_collection(cols: &mut Vec<Folder>, id: NodeId, index: usize) -> bool {
+    let Some(from) = cols.iter().position(|c| c.id == id) else {
+        return false;
+    };
+    let Some(to) = slot_after_move(cols.len(), from, index) else {
+        return false;
+    };
+    let folder = cols.remove(from);
+    cols.insert(to, folder);
+    true
+}
+
+fn move_node(cols: &mut Vec<Folder>, id: NodeId, target: NodeId, index: usize) -> bool {
+    if cols.iter().any(|c| c.id == id) {
+        return false;
+    }
+    let Some(old_parent) = ancestors(cols, id).and_then(|path| path.last().map(|f| f.id)) else {
+        return false;
+    };
+    let Some(target_folder) = find_folder(cols, target) else {
+        return false;
+    };
+    let target_len = target_folder.items.len();
+    let inside_id =
+        target == id || ancestors(cols, target).is_some_and(|path| path.iter().any(|f| f.id == id));
+    if inside_id {
+        return false;
+    }
+    let Some(from) = find_folder(cols, old_parent)
+        .and_then(|folder| folder.items.iter().position(|n| n.id() == id))
+    else {
+        return false;
+    };
+
+    if old_parent == target {
+        let Some(to) = slot_after_move(target_len, from, index) else {
+            return false;
+        };
+        let Some(folder) = find_folder_mut(cols, target) else {
+            return false;
+        };
+        let node = folder.items.remove(from);
+        folder.items.insert(to, node);
+        folder.expanded = true;
+        return true;
+    }
+
+    let Some(node) = remove(cols, id) else {
+        return false;
+    };
+    let Some(folder) = find_folder_mut(cols, target) else {
+        return false;
+    };
+    let to = index.min(folder.items.len());
+    folder.items.insert(to, node);
+    folder.expanded = true;
+    true
+}
+
+/// Position of an item moved from `from` to drop slot `index` in a list of `len` items
+/// (the item still in the list). None when the item stays where it is.
+fn slot_after_move(len: usize, from: usize, index: usize) -> Option<usize> {
+    let index = index.min(len);
+    let to = if from < index { index - 1 } else { index };
+    (to != from).then_some(to)
+}
+
 pub fn descendant_ids(node: &Node) -> Vec<NodeId> {
     let mut ids = Vec::new();
     collect_ids(node, &mut ids);
@@ -471,5 +546,123 @@ mod tests {
                 id_of(&cols, "R2"),
             ]
         );
+    }
+
+    fn names(items: &[Node]) -> Vec<&str> {
+        items.iter().map(|node| node.name()).collect()
+    }
+
+    fn collection_names(cols: &[Folder]) -> Vec<&str> {
+        cols.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    fn abc_fixture() -> Vec<Folder> {
+        let mut c = Folder::new_collection("C");
+        for name in ["a", "b", "c"] {
+            c.items.push(Node::Request(RequestItem::new(name)));
+        }
+        vec![c]
+    }
+
+    #[test]
+    fn move_to_reorders_within_a_folder() {
+        let mut cols = abc_fixture();
+        let col = cols[0].id;
+        let a = id_of(&cols, "a");
+        assert!(move_to(&mut cols, a, Some(col), 3));
+        assert_eq!(names(&cols[0].items), ["b", "c", "a"]);
+
+        let mut cols = abc_fixture();
+        let col = cols[0].id;
+        let c = id_of(&cols, "c");
+        assert!(move_to(&mut cols, c, Some(col), 0));
+        assert_eq!(names(&cols[0].items), ["c", "a", "b"]);
+
+        let mut cols = abc_fixture();
+        let col = cols[0].id;
+        let b = id_of(&cols, "b");
+        assert!(!move_to(&mut cols, b, Some(col), 1));
+        assert!(!move_to(&mut cols, b, Some(col), 2));
+        assert_eq!(names(&cols[0].items), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn move_to_moves_request_into_another_folder() {
+        let mut cols = fixture();
+        let r3 = id_of(&cols, "R3");
+        let f2 = id_of(&cols, "F2");
+        assert!(move_to(&mut cols, r3, Some(f2), 0));
+        assert_eq!(
+            names(&find_folder(&cols, f2).expect("F2 is in the fixture").items),
+            ["R3", "R2"]
+        );
+        assert_eq!(names(&cols[0].items), ["F1"]);
+        assert!(find_request(&cols, r3).is_some());
+    }
+
+    #[test]
+    fn move_to_moves_folder_into_another_collection() {
+        let mut cols = fixture();
+        let f1 = id_of(&cols, "F1");
+        let c2 = id_of(&cols, "C2");
+        assert!(move_to(&mut cols, f1, Some(c2), 0));
+        assert_eq!(names(&cols[0].items), ["R3"]);
+        assert_eq!(names(&cols[1].items), ["F1"]);
+    }
+
+    #[test]
+    fn move_to_expands_target_folder() {
+        let mut cols = fixture();
+        let f2 = id_of(&cols, "F2");
+        let r3 = id_of(&cols, "R3");
+        find_folder_mut(&mut cols, f2)
+            .expect("F2 is in the fixture")
+            .expanded = false;
+        assert!(move_to(&mut cols, r3, Some(f2), 1));
+        assert!(
+            find_folder(&cols, f2)
+                .expect("F2 is in the fixture")
+                .expanded
+        );
+    }
+
+    #[test]
+    fn move_to_rejects_invalid_targets() {
+        let mut cols = fixture();
+        let f1 = id_of(&cols, "F1");
+        let f2 = id_of(&cols, "F2");
+        let c2 = id_of(&cols, "C2");
+        let r3 = id_of(&cols, "R3");
+        assert!(!move_to(&mut cols, f1, Some(f2), 0));
+        assert!(!move_to(&mut cols, f1, Some(f1), 0));
+        assert!(!move_to(&mut cols, c2, Some(f2), 0));
+        assert!(!move_to(&mut cols, f1, None, 0));
+        assert!(!move_to(&mut cols, r3, Some(new_id()), 0));
+        assert!(!move_to(&mut cols, new_id(), Some(f2), 0));
+        assert_eq!(names(&cols[0].items), ["F1", "R3"]);
+        assert_eq!(
+            names(&find_folder(&cols, f2).expect("F2 is in the fixture").items),
+            ["R2"]
+        );
+    }
+
+    #[test]
+    fn move_to_reorders_collections() {
+        let mut cols = vec![Folder::new_collection("C1"), Folder::new_collection("C2")];
+        let c1 = cols[0].id;
+        assert!(move_to(&mut cols, c1, None, 2));
+        assert_eq!(collection_names(&cols), ["C2", "C1"]);
+
+        let mut cols = vec![
+            Folder::new_collection("C1"),
+            Folder::new_collection("C2"),
+            Folder::new_collection("C3"),
+        ];
+        let c1 = cols[0].id;
+        let c2 = cols[1].id;
+        assert!(move_to(&mut cols, c1, None, 99));
+        assert_eq!(collection_names(&cols), ["C2", "C3", "C1"]);
+        assert!(!move_to(&mut cols, c2, None, 1));
+        assert_eq!(collection_names(&cols), ["C2", "C3", "C1"]);
     }
 }

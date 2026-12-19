@@ -3,10 +3,12 @@
 use egui::{
     CornerRadius, Frame, Grid, Label, Margin, RichText, ScrollArea, Sides, Spinner, Stroke, Ui,
 };
-use rustman_core::{json, ResponseData};
+use rustman_cookies::{format_cookie_date, now_secs};
+use rustman_core::{json, Cookie, ResponseData};
 use rustman_ui_kit::{
     code_view, empty_state, human_duration, human_size, icon, icon_text_button, mix, muted, pal,
-    pill, readable, segmented, status_color, tab_bar, Icon, ACCENT, DANGER, WARNING,
+    pill, readable, segmented, small_icon_button, status_color, tab_bar, Icon, ACCENT, DANGER,
+    INFO, PURPLE, SUCCESS, WARNING,
 };
 
 /// Most response text shown at once, in bytes.
@@ -28,6 +30,7 @@ enum Tab {
     #[default]
     Body,
     Headers,
+    Cookies,
 }
 
 /// Viewer state kept between frames.
@@ -43,6 +46,7 @@ pub struct ResponseState {
 pub struct ResponseOutput {
     pub cancel: bool,
     pub save_body: bool,
+    pub open_cookies: bool,
 }
 
 /// Display forms of a response body.
@@ -165,10 +169,7 @@ fn show_done(
     Sides::new().show(
         ui,
         |ui| {
-            let tabs = [
-                (Tab::Body, "Body".to_owned()),
-                (Tab::Headers, format!("Headers ({})", resp.headers.len())),
-            ];
+            let tabs = tab_labels(resp);
             tab_bar(ui, &mut state.tab, &tabs);
         },
         |ui| {
@@ -178,6 +179,10 @@ fn show_done(
             ui.label(RichText::new(human_duration(resp.elapsed_ms)).color(muted(ui)));
             let status = format!("{} {}", resp.status, resp.status_text);
             pill(ui, status.trim(), status_color(resp.status));
+            if resp.redirects > 0 {
+                ui.label(RichText::new(redirects_text(resp.redirects)).color(muted(ui)))
+                    .on_hover_text(resp.final_url.as_str());
+            }
         },
     );
     let out = match state.tab {
@@ -186,6 +191,7 @@ fn show_done(
             show_headers(ui, resp, generation);
             ResponseOutput::default()
         }
+        Tab::Cookies => show_cookies(ui, resp, generation),
     };
     state.cache = Some((generation, text));
     out
@@ -278,9 +284,151 @@ fn show_headers(ui: &mut Ui, resp: &ResponseData, generation: u64) {
     });
 }
 
+/// Labels of the tab strip, with the counters of headers and cookies.
+fn tab_labels(resp: &ResponseData) -> [(Tab, String); 3] {
+    [
+        (Tab::Body, "Body".to_owned()),
+        (Tab::Headers, format!("Headers ({})", resp.headers.len())),
+        (
+            Tab::Cookies,
+            format!("Cookies ({})", resp.set_cookies.len()),
+        ),
+    ]
+}
+
+/// Meta row text for a response that followed redirects.
+fn redirects_text(redirects: u32) -> String {
+    let noun = if redirects == 1 {
+        "redirect"
+    } else {
+        "redirects"
+    };
+    format!("{redirects} {noun}")
+}
+
+/// Cookies set by the response: a table with copy buttons and the cookie header copy.
+fn show_cookies(ui: &mut Ui, resp: &ResponseData, generation: u64) -> ResponseOutput {
+    let mut out = ResponseOutput::default();
+    if resp.set_cookies.is_empty() {
+        empty_state(
+            ui,
+            Icon::Cookie,
+            "No cookies",
+            "This response did not set any cookies",
+        );
+        return out;
+    }
+    let now = now_secs();
+    ui.horizontal(|ui| {
+        if icon_text_button(ui, Icon::Copy, "Copy as Cookie header").clicked() {
+            ui.ctx().copy_text(cookie_header(&resp.set_cookies));
+        }
+        if icon_text_button(ui, Icon::Cookie, "Open cookie manager").clicked() {
+            out.open_cookies = true;
+        }
+    });
+    viewer_frame(ui).show(ui, |ui| {
+        ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Grid::new(("resp_cookies", generation))
+                    .striped(true)
+                    .num_columns(7)
+                    .spacing([20.0, 8.0])
+                    .show(ui, |ui| {
+                        for cookie in &resp.set_cookies {
+                            ui.add(
+                                Label::new(RichText::new(&cookie.name).strong()).selectable(true),
+                            );
+                            ui.add(
+                                Label::new(shorten(&cookie.value, VALUE_CHARS)).selectable(true),
+                            )
+                            .on_hover_text(cookie.value.as_str());
+                            ui.add(Label::new(domain_text(cookie)).selectable(true));
+                            ui.add(Label::new(cookie.path.as_str()).selectable(true));
+                            ui.add(Label::new(
+                                RichText::new(expires_text(cookie.expires, now)).color(muted(ui)),
+                            ));
+                            ui.horizontal(|ui| {
+                                if cookie.http_only {
+                                    pill(ui, "HttpOnly", INFO);
+                                }
+                                if cookie.secure {
+                                    pill(ui, "Secure", SUCCESS);
+                                }
+                                if !cookie.same_site.is_empty() {
+                                    pill(ui, &cookie.same_site, PURPLE);
+                                }
+                            });
+                            if small_icon_button(ui, Icon::Copy, "Copy name=value").clicked() {
+                                ui.ctx().copy_text(pair(cookie));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    });
+    out
+}
+
+/// Cookie value shown in the table is cut after this many characters.
+const VALUE_CHARS: usize = 60;
+
+/// Text cut after `max_chars` characters, with "…" appended when it was cut.
+fn shorten(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(max_chars).collect();
+    short.push('…');
+    short
+}
+
+/// `name=value` of one cookie.
+fn pair(cookie: &Cookie) -> String {
+    format!("{}={}", cookie.name, cookie.value)
+}
+
+/// `Cookie` header value of all cookies: `name=value; name=value`.
+fn cookie_header(cookies: &[Cookie]) -> String {
+    cookies.iter().map(pair).collect::<Vec<_>>().join("; ")
+}
+
+/// Domain as the table shows it: a leading dot marks cookies that also cover subdomains.
+fn domain_text(cookie: &Cookie) -> String {
+    if cookie.host_only {
+        cookie.domain.clone()
+    } else {
+        format!(".{}", cookie.domain)
+    }
+}
+
+/// Expiry as the table shows it.
+fn expires_text(expires: Option<i64>, now: i64) -> String {
+    match expires {
+        None => "Session".to_owned(),
+        Some(at) if at <= now => "Expired".to_owned(),
+        Some(at) => format_cookie_date(at),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cookie(name: &str, expires: Option<i64>) -> Cookie {
+        Cookie {
+            name: name.into(),
+            value: "v".into(),
+            domain: "example.com".into(),
+            host_only: false,
+            expires,
+            secure: true,
+            http_only: true,
+            same_site: "Lax".into(),
+            ..Cookie::default()
+        }
+    }
 
     fn response(body: &[u8], content_type: Option<&str>) -> ResponseData {
         ResponseData {
@@ -374,6 +522,76 @@ mod tests {
                     ResponseOutput::default()
                 );
                 state.tab = Tab::Body;
+            });
+        }
+    }
+
+    #[test]
+    fn tab_labels_count_headers_and_cookies() {
+        let resp = ResponseData {
+            headers: vec![("A".to_owned(), "1".to_owned())],
+            set_cookies: vec![cookie("a", None), cookie("b", None), cookie("c", None)],
+            ..response(b"", None)
+        };
+        let labels = tab_labels(&resp);
+        assert_eq!(labels[1], (Tab::Headers, "Headers (1)".to_owned()));
+        assert_eq!(labels[2], (Tab::Cookies, "Cookies (3)".to_owned()));
+        let none = tab_labels(&response(b"", None));
+        assert_eq!(none[2], (Tab::Cookies, "Cookies (0)".to_owned()));
+    }
+
+    #[test]
+    fn expires_text_session_expired_or_formatted() {
+        let now = 1_000_000;
+        assert_eq!(expires_text(None, now), "Session");
+        assert_eq!(expires_text(Some(999_999), now), "Expired");
+        assert_eq!(expires_text(Some(now), now), "Expired");
+        assert_eq!(
+            expires_text(Some(1_445_412_480), now),
+            "Wed, 21 Oct 2015 07:28:00 GMT"
+        );
+    }
+
+    #[test]
+    fn redirects_text_counts_redirects() {
+        assert_eq!(redirects_text(1), "1 redirect");
+        assert_eq!(redirects_text(2), "2 redirects");
+    }
+
+    #[test]
+    fn shorten_cuts_after_max_chars() {
+        assert_eq!(shorten("abc", 3), "abc");
+        assert_eq!(shorten("abcd", 3), "abc…");
+        assert_eq!(shorten(&"x".repeat(60), VALUE_CHARS), "x".repeat(60));
+    }
+
+    #[test]
+    fn headless_cookies_tab() {
+        let ctx = egui::Context::default();
+        let now = now_secs();
+        let with_cookies = ResponseData {
+            set_cookies: vec![
+                cookie("sid", None),
+                cookie("old", Some(now - 60)),
+                cookie("keep", Some(now + 3600)),
+            ],
+            ..response(b"", None)
+        };
+        let without = response(b"", None);
+        let mut state = ResponseState {
+            tab: Tab::Cookies,
+            ..ResponseState::default()
+        };
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(
+                    show(ui, &mut state, ResponseView::Done(&with_cookies), 4),
+                    ResponseOutput::default()
+                );
+                assert_eq!(
+                    show(ui, &mut state, ResponseView::Done(&without), 5),
+                    ResponseOutput::default()
+                );
             });
         }
     }

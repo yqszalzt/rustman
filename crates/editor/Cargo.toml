@@ -9,4 +9,5 @@ license.workspace = true
 egui.workspace = true
 rustman-core.workspace = true
 rustman-ui-kit.workspace = true
+rustman-curl.workspace = true
 serde_json.workspace = true

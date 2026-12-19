@@ -3,16 +3,18 @@
 use std::collections::HashSet;
 
 use egui::{
-    pos2, vec2, Align, Align2, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modal,
-    Painter, Popup, Rect, Response, RichText, ScrollArea, Sense, Sides, Stroke, TextEdit,
-    TextStyle, Ui, Vec2,
+    pos2, vec2, Align, Align2, CornerRadius, CursorIcon, DragAndDrop, FontId, Frame, Id, Key,
+    LayerId, Layout, Margin, Modal, Order, Painter, Popup, Rect, Response, RichText, ScrollArea,
+    Sense, Sides, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
 };
-use rustman_core::{Folder, Node, NodeId, RequestItem};
+use rustman_core::{Folder, HistoryEntry, Node, NodeId, RequestItem};
 use rustman_ui_kit::{
     accent_button, danger_button, elided, empty_state, ghost_button, icon, icon_button,
-    method_color, method_short, muted, paint_icon, pal, readable, small_icon_button, Icon, ACCENT,
-    DANGER,
+    method_color, method_short, mix, muted, paint_icon, pal, readable, segmented,
+    small_icon_button, Icon, ACCENT, DANGER,
 };
+
+mod history;
 
 const ROW_HEIGHT: f32 = 28.0;
 const INDENT: f32 = 14.0;
@@ -21,13 +23,23 @@ const METHOD_COLUMN: f32 = 40.0;
 const FOLDER_NAME_OFFSET: f32 = 38.0;
 const RIGHT_PAD: f32 = 8.0;
 
+/// What the sidebar lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Collections,
+    History,
+}
+
 /// Persistent UI state of the sidebar.
 #[derive(Default)]
 pub struct SidebarState {
     pub filter: String,
+    mode: Mode,
     renaming: Option<(NodeId, String)>,
     rename_focus: bool,
     confirm_delete: Option<(NodeId, String)>,
+    history_confirm: Option<history::HistoryConfirm>,
 }
 
 impl SidebarState {
@@ -50,6 +62,20 @@ pub enum SidebarAction {
     SetExpanded(NodeId, bool),
     Move(NodeId, i32),
     Export(NodeId),
+    ImportCurl,
+    /// Drag and drop: move `id` into `parent` (None = top level) at slot `index`,
+    /// counted before the removal.
+    MoveTo {
+        id: NodeId,
+        parent: Option<NodeId>,
+        index: usize,
+    },
+    HistoryOpen(NodeId),
+    HistorySaveAsNew(NodeId),
+    HistoryRestore(NodeId),
+    HistoryCopyCurl(NodeId),
+    HistoryDelete(NodeId),
+    HistoryClear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,74 +89,141 @@ enum RowKind {
 pub fn show(
     ui: &mut Ui,
     collections: &[Folder],
+    history: &[HistoryEntry],
     state: &mut SidebarState,
     active: Option<NodeId>,
+    now_ms: i64,
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
 
+    let current = state.mode;
+    let mut next = current;
+    let mut ask_clear = false;
+    let has_history = !history.is_empty();
     Sides::new().show(
         ui,
         |ui| {
-            ui.add_space(2.0);
-            ui.label(RichText::new("Collections").strong());
+            segmented(
+                ui,
+                &mut next,
+                &[
+                    (Mode::Collections, None, "Collections"),
+                    (Mode::History, None, "History"),
+                ],
+            );
         },
-        |ui| {
-            let button = icon_button(ui, Icon::Plus, "New collection or import");
-            Popup::menu(&button).show(|ui| {
-                if menu_item(ui, RichText::new("New collection")) {
-                    actions.push(SidebarAction::NewCollection);
+        |ui| match current {
+            Mode::Collections => {
+                let button = icon_button(ui, Icon::Plus, "New collection or import");
+                Popup::menu(&button).show(|ui| {
+                    if menu_item(ui, RichText::new("New collection")) {
+                        actions.push(SidebarAction::NewCollection);
+                    }
+                    if menu_item(ui, RichText::new("Import Postman collection…")) {
+                        actions.push(SidebarAction::Import);
+                    }
+                    if menu_item(ui, RichText::new("Import cURL…")) {
+                        actions.push(SidebarAction::ImportCurl);
+                    }
+                });
+            }
+            Mode::History => {
+                if has_history && ghost_button(ui, "Clear").clicked() {
+                    ask_clear = true;
                 }
-                if menu_item(ui, RichText::new("Import Postman collection…")) {
-                    actions.push(SidebarAction::Import);
-                }
-            });
+            }
         },
     );
+    state.mode = next;
+    if ask_clear {
+        state.history_confirm = Some(history::HistoryConfirm::Clear);
+    }
 
     search_field(ui, &mut state.filter);
     ui.add_space(2.0);
 
-    if collections.is_empty() {
-        empty_state(
-            ui,
-            Icon::Inbox,
-            "No collections yet",
-            "Create one or import from Postman",
-        );
-        ui.vertical_centered(|ui| {
-            if accent_button(ui, "New collection").clicked() {
-                actions.push(SidebarAction::NewCollection);
-            }
-            if ghost_button(ui, "Import").clicked() {
-                actions.push(SidebarAction::Import);
-            }
-        });
-    } else {
-        let visible = filter_visible(collections, &state.filter);
-        let mut tree = TreeCtx {
-            state: &mut *state,
-            active,
-            visible: visible.as_ref(),
-            actions: &mut actions,
-        };
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if visible.as_ref().is_some_and(|set| set.is_empty()) {
-                    ui.add_space(10.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("No requests match").color(muted(ui)));
-                    });
+    match state.mode {
+        Mode::History => {
+            history::show(ui, collections, history, state, now_ms, &mut actions);
+        }
+        Mode::Collections if collections.is_empty() => {
+            empty_state(
+                ui,
+                Icon::Inbox,
+                "No collections yet",
+                "Create one or import from Postman",
+            );
+            ui.vertical_centered(|ui| {
+                if accent_button(ui, "New collection").clicked() {
+                    actions.push(SidebarAction::NewCollection);
                 }
-                for col in collections {
-                    tree.folder_node(ui, col, 0, RowKind::Collection);
+                if ghost_button(ui, "Import").clicked() {
+                    actions.push(SidebarAction::Import);
                 }
             });
+        }
+        Mode::Collections => {
+            let visible = filter_visible(collections, &state.filter);
+            let dragging = DragAndDrop::payload::<NodeId>(ui.ctx()).map(|id| *id);
+            let mut tree = TreeCtx {
+                state: &mut *state,
+                collections,
+                active,
+                visible: visible.as_ref(),
+                dragging,
+                actions: &mut actions,
+            };
+            ScrollArea::vertical()
+                .id_salt("sidebar_tree")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if visible.as_ref().is_some_and(|set| set.is_empty()) {
+                        ui.add_space(10.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("No requests match").color(muted(ui)));
+                        });
+                    }
+                    for col in collections {
+                        tree.folder_node(ui, col, 0, RowKind::Collection);
+                    }
+                });
+            if let Some(name) = dragging.and_then(|id| name_of(collections, id)) {
+                paint_drag_ghost(ui, &name);
+            }
+        }
     }
 
     delete_modal(ui, state, &mut actions);
+    history::confirm_modal(ui, state, history.len(), &mut actions);
     actions
+}
+
+/// Small label that follows the pointer while a row is dragged.
+fn paint_drag_ghost(ui: &Ui, name: &str) {
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    let p = pal(ui);
+    let painter = ui.ctx().layer_painter(LayerId::new(
+        Order::Tooltip,
+        Id::new("rustman_sidebar_ghost"),
+    ));
+    let galley = painter.layout_no_wrap(
+        name.to_owned(),
+        TextStyle::Body.resolve(ui.style()),
+        p.strong,
+    );
+    let rect = Rect::from_min_size(pos + vec2(14.0, 14.0), galley.size() + vec2(16.0, 8.0));
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        p.raised,
+        Stroke::new(1.0, ACCENT),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + vec2(8.0, 4.0), galley, p.strong);
 }
 
 /// Search box: magnifier, frameless text field and a clear button while there is text.
@@ -209,8 +302,11 @@ fn walk_folder(folder: &Folder, needle: &str, force: bool, out: &mut HashSet<Nod
 
 struct TreeCtx<'a> {
     state: &'a mut SidebarState,
+    collections: &'a [Folder],
     active: Option<NodeId>,
     visible: Option<&'a HashSet<NodeId>>,
+    /// Node being dragged right now.
+    dragging: Option<NodeId>,
     actions: &'a mut Vec<SidebarAction>,
 }
 
@@ -223,17 +319,73 @@ impl TreeCtx<'_> {
         matches!(&self.state.renaming, Some((rid, _)) if *rid == id)
     }
 
+    /// Rows are draggable unless their name is being edited.
+    fn row_sense(&self, id: NodeId) -> Sense {
+        if self.is_renaming(id) {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        }
+    }
+
+    /// Starts a drag from this row, and while something is dragged over it shows the
+    /// drop indicator and emits `MoveTo` on release.
+    fn drag_and_drop(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        resp: &Response,
+        id: NodeId,
+        kind: RowKind,
+        depth: usize,
+    ) {
+        if !self.is_renaming(id) {
+            resp.dnd_set_drag_payload(id);
+        }
+        let Some(dragged) = self.dragging else {
+            return;
+        };
+        if !resp.contains_pointer() {
+            return;
+        }
+        let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        let zone = zone_at(
+            (pos.y - rect.top()) / rect.height(),
+            kind != RowKind::Request,
+        );
+        let Some((parent, index)) = drop_target(self.collections, dragged, id, zone) else {
+            return;
+        };
+        let mut indent = rect.left() + LEFT_PAD + depth as f32 * INDENT;
+        if zone == Zone::After && parent == Some(id) {
+            // The node becomes the first child: draw the line one level deeper.
+            indent += INDENT;
+        }
+        paint_drop_indicator(ui, rect, zone, indent);
+        if resp.dnd_release_payload::<NodeId>().is_some() {
+            self.actions.push(SidebarAction::MoveTo {
+                id: dragged,
+                parent,
+                index,
+            });
+        }
+    }
+
     fn folder_node(&mut self, ui: &mut Ui, folder: &Folder, depth: usize, kind: RowKind) {
         if !self.is_visible(folder.id) {
             return;
         }
         let expanded = self.visible.is_some() || folder.expanded;
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(width, ROW_HEIGHT), self.row_sense(folder.id));
         let painter = ui.painter().with_clip_rect(rect);
         let p = pal(ui);
         paint_background(ui, &painter, rect, &resp, false);
         paint_guides(ui, &painter, rect, depth);
+        self.drag_and_drop(ui, rect, &resp, folder.id, kind, depth);
 
         let x = rect.left() + LEFT_PAD + depth as f32 * INDENT;
         let mid = rect.center().y;
@@ -292,12 +444,13 @@ impl TreeCtx<'_> {
             return;
         }
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), self.row_sense(req.id));
         let painter = ui.painter().with_clip_rect(rect);
         let p = pal(ui);
         let is_active = self.active == Some(req.id);
         paint_background(ui, &painter, rect, &resp, is_active);
         paint_guides(ui, &painter, rect, depth);
+        self.drag_and_drop(ui, rect, &resp, req.id, RowKind::Request, depth);
 
         let x = rect.left() + LEFT_PAD + depth as f32 * INDENT;
         let mid = rect.center().y;
@@ -399,6 +552,181 @@ impl TreeCtx<'_> {
         ui.separator();
         if menu_item(ui, RichText::new("Delete").color(DANGER)) {
             self.state.confirm_delete = Some((id, name.to_owned()));
+        }
+    }
+}
+
+/// Where in a hovered row a dragged node would be dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Zone {
+    Before,
+    Into,
+    After,
+}
+
+/// Drop zone for a pointer at `frac` (0 = top, 1 = bottom) of a row. Rows that cannot
+/// contain children are split in two halves.
+fn zone_at(frac: f32, can_nest: bool) -> Zone {
+    if can_nest {
+        if frac < 0.25 {
+            Zone::Before
+        } else if frac > 0.75 {
+            Zone::After
+        } else {
+            Zone::Into
+        }
+    } else if frac < 0.5 {
+        Zone::Before
+    } else {
+        Zone::After
+    }
+}
+
+/// Position of a node in the tree.
+struct Located {
+    /// None for a top-level collection.
+    parent: Option<NodeId>,
+    index: usize,
+    is_folder: bool,
+}
+
+fn locate(collections: &[Folder], id: NodeId) -> Option<Located> {
+    if let Some(index) = collections.iter().position(|c| c.id == id) {
+        return Some(Located {
+            parent: None,
+            index,
+            is_folder: true,
+        });
+    }
+    collections.iter().find_map(|c| locate_in(c, id))
+}
+
+fn locate_in(folder: &Folder, id: NodeId) -> Option<Located> {
+    if let Some(index) = folder.items.iter().position(|n| n.id() == id) {
+        return Some(Located {
+            parent: Some(folder.id),
+            index,
+            is_folder: matches!(folder.items[index], Node::Folder(_)),
+        });
+    }
+    folder.items.iter().find_map(|n| match n {
+        Node::Folder(f) => locate_in(f, id),
+        Node::Request(_) => None,
+    })
+}
+
+fn folder_by_id(folder: &Folder, id: NodeId) -> Option<&Folder> {
+    if folder.id == id {
+        return Some(folder);
+    }
+    folder.items.iter().find_map(|n| match n {
+        Node::Folder(f) => folder_by_id(f, id),
+        Node::Request(_) => None,
+    })
+}
+
+/// True when `id` is somewhere below `folder`.
+fn contains_id(folder: &Folder, id: NodeId) -> bool {
+    folder.items.iter().any(|n| {
+        n.id() == id
+            || match n {
+                Node::Folder(f) => contains_id(f, id),
+                Node::Request(_) => false,
+            }
+    })
+}
+
+fn name_of(collections: &[Folder], id: NodeId) -> Option<String> {
+    fn walk(folder: &Folder, id: NodeId) -> Option<String> {
+        if folder.id == id {
+            return Some(folder.name.clone());
+        }
+        folder.items.iter().find_map(|n| match n {
+            Node::Folder(f) => walk(f, id),
+            Node::Request(r) => (r.id == id).then(|| r.name.clone()),
+        })
+    }
+    collections.iter().find_map(|c| walk(c, id))
+}
+
+/// Resolves a drop of `dragged` on the row `hovered` to `(parent, index)` for
+/// `SidebarAction::MoveTo`; the index counts before the removal. None when the drop
+/// is not allowed or would not change the position. The lower part of an expanded,
+/// non-empty folder row means "first child".
+pub(crate) fn drop_target(
+    collections: &[Folder],
+    dragged: NodeId,
+    hovered: NodeId,
+    zone: Zone,
+) -> Option<(Option<NodeId>, usize)> {
+    if dragged == hovered {
+        return None;
+    }
+    let from = locate(collections, dragged)?;
+    let (parent, index) = resolve_drop(collections, dragged, hovered, zone, &from)?;
+    let unchanged = parent == from.parent && (index == from.index || index == from.index + 1);
+    (!unchanged).then_some((parent, index))
+}
+
+fn resolve_drop(
+    collections: &[Folder],
+    dragged: NodeId,
+    hovered: NodeId,
+    zone: Zone,
+    from: &Located,
+) -> Option<(Option<NodeId>, usize)> {
+    let over = locate(collections, hovered)?;
+    if from.parent.is_none() {
+        // Collections are only reordered among collections.
+        if over.parent.is_some() {
+            return None;
+        }
+        return match zone {
+            Zone::Before => Some((None, over.index)),
+            Zone::After => Some((None, over.index + 1)),
+            Zone::Into => None,
+        };
+    }
+    let dragged_folder = collections.iter().find_map(|c| folder_by_id(c, dragged));
+    if dragged_folder.is_some_and(|f| contains_id(f, hovered)) {
+        return None;
+    }
+    let target = collections.iter().find_map(|c| folder_by_id(c, hovered));
+    match zone {
+        Zone::Into => {
+            if !over.is_folder {
+                return None;
+            }
+            Some((Some(hovered), target?.items.len()))
+        }
+        Zone::Before => Some((Some(over.parent?), over.index)),
+        Zone::After => {
+            if target.is_some_and(|f| f.expanded && !f.items.is_empty()) {
+                Some((Some(hovered), 0))
+            } else {
+                Some((Some(over.parent?), over.index + 1))
+            }
+        }
+    }
+}
+
+/// Insertion line between rows, or an outline around the folder that would take the node.
+fn paint_drop_indicator(ui: &Ui, rect: Rect, zone: Zone, indent: f32) {
+    let painter = ui.painter();
+    let radius = CornerRadius::same(6);
+    match zone {
+        Zone::Into => {
+            painter.rect_filled(rect, radius, mix(pal(ui).bg, ACCENT, 0.14));
+            painter.rect_stroke(rect, radius, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+        }
+        Zone::Before | Zone::After => {
+            let y = if zone == Zone::Before {
+                rect.top() + 1.0
+            } else {
+                rect.bottom() - 1.0
+            };
+            painter.hline(indent..=rect.right() - 4.0, y, Stroke::new(2.0, ACCENT));
+            painter.circle_filled(pos2(indent, y), 3.0, ACCENT);
         }
     }
 }
@@ -588,7 +916,7 @@ mod tests {
         let mut actions = Vec::new();
         for _ in 0..2 {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                actions = show(ui, &cols, &mut state, Some(deep_id));
+                actions = show(ui, &cols, &[], &mut state, Some(deep_id), 0);
             });
         }
         assert!(actions.is_empty());
@@ -602,15 +930,274 @@ mod tests {
         state.start_rename(deep_id, "Deep");
         for _ in 0..2 {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                show(ui, &cols, &mut state, Some(deep_id));
+                show(ui, &cols, &[], &mut state, Some(deep_id), 0);
             });
         }
 
         let empty: Vec<Folder> = Vec::new();
         for _ in 0..2 {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                show(ui, &empty, &mut state, None);
+                show(ui, &empty, &[], &mut state, None, 0);
             });
         }
+    }
+
+    fn sample_history() -> Vec<HistoryEntry> {
+        let mut ok = HistoryEntry {
+            name: "List".to_owned(),
+            url: "https://api.test/users".to_owned(),
+            status: Some(200),
+            elapsed_ms: 120,
+            size: 2048,
+            sent_at_ms: 1_000_000,
+            ..HistoryEntry::default()
+        };
+        ok.request.url = ok.url.clone();
+        let failed = HistoryEntry {
+            url: "http://localhost:1/x".to_owned(),
+            error: Some("Connection refused".to_owned()),
+            sent_at_ms: 500_000,
+            ..HistoryEntry::default()
+        };
+        let pending = HistoryEntry {
+            sent_at_ms: 999_000,
+            ..HistoryEntry::default()
+        };
+        vec![ok, pending, failed]
+    }
+
+    #[test]
+    fn headless_smoke_history_mode() {
+        let ctx = egui::Context::default();
+        let (cols, _) = three_level_tree();
+        let history = sample_history();
+        let mut state = SidebarState {
+            mode: Mode::History,
+            ..SidebarState::default()
+        };
+        let mut actions = Vec::new();
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                actions = show(ui, &cols, &history, &mut state, None, 100_000_000);
+            });
+        }
+        assert!(actions.is_empty());
+
+        state.filter = "users".to_owned();
+        state.history_confirm = Some(history::HistoryConfirm::Clear);
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                show(ui, &cols, &history, &mut state, None, 100_000_000);
+            });
+        }
+
+        state.filter.clear();
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                show(ui, &cols, &[], &mut state, None, 0);
+            });
+        }
+    }
+
+    struct Dnd {
+        cols: Vec<Folder>,
+        col1: NodeId,
+        col2: NodeId,
+        folder: NodeId,
+        child_folder: NodeId,
+        a: NodeId,
+        b: NodeId,
+        c: NodeId,
+        other: NodeId,
+    }
+
+    /// C1 { F { A, B, G { C } }, other }, C2 {}
+    fn dnd_tree() -> Dnd {
+        let a = request("A", "u");
+        let b = request("B", "u");
+        let c = request("C", "u");
+        let other = request("Other", "u");
+        let (a_id, b_id, c_id, other_id) = (a.id, b.id, c.id, other.id);
+        let mut g = Folder::new_folder("G");
+        g.items.push(Node::Request(c));
+        let child_folder = g.id;
+        let mut f = Folder::new_folder("F");
+        f.items.push(Node::Request(a));
+        f.items.push(Node::Request(b));
+        f.items.push(Node::Folder(g));
+        let folder = f.id;
+        let mut col1 = Folder::new_collection("C1");
+        col1.items.push(Node::Folder(f));
+        col1.items.push(Node::Request(other));
+        let col2 = Folder::new_collection("C2");
+        Dnd {
+            col1: col1.id,
+            col2: col2.id,
+            cols: vec![col1, col2],
+            folder,
+            child_folder,
+            a: a_id,
+            b: b_id,
+            c: c_id,
+            other: other_id,
+        }
+    }
+
+    #[test]
+    fn drop_target_request_before_and_after_sibling() {
+        let t = dnd_tree();
+        assert_eq!(
+            drop_target(&t.cols, t.b, t.a, Zone::Before),
+            Some((Some(t.folder), 0))
+        );
+        assert_eq!(
+            drop_target(&t.cols, t.a, t.b, Zone::After),
+            Some((Some(t.folder), 2))
+        );
+        assert_eq!(
+            drop_target(&t.cols, t.other, t.a, Zone::After),
+            Some((Some(t.folder), 1))
+        );
+    }
+
+    #[test]
+    fn drop_target_into_folder_appends() {
+        let t = dnd_tree();
+        assert_eq!(
+            drop_target(&t.cols, t.other, t.folder, Zone::Into),
+            Some((Some(t.folder), 3))
+        );
+        assert_eq!(
+            drop_target(&t.cols, t.a, t.col2, Zone::Into),
+            Some((Some(t.col2), 0))
+        );
+        assert_eq!(drop_target(&t.cols, t.other, t.a, Zone::Into), None);
+    }
+
+    #[test]
+    fn drop_target_rejects_cycles_and_self() {
+        let t = dnd_tree();
+        assert_eq!(
+            drop_target(&t.cols, t.folder, t.child_folder, Zone::Into),
+            None
+        );
+        assert_eq!(drop_target(&t.cols, t.folder, t.c, Zone::Before), None);
+        assert_eq!(drop_target(&t.cols, t.folder, t.folder, Zone::Into), None);
+        assert_eq!(drop_target(&t.cols, t.a, t.a, Zone::After), None);
+    }
+
+    #[test]
+    fn drop_target_collections_reorder_only() {
+        let t = dnd_tree();
+        assert_eq!(drop_target(&t.cols, t.col1, t.folder, Zone::Into), None);
+        assert_eq!(drop_target(&t.cols, t.col1, t.folder, Zone::After), None);
+        assert_eq!(drop_target(&t.cols, t.col1, t.col2, Zone::Into), None);
+        assert_eq!(
+            drop_target(&t.cols, t.col1, t.col2, Zone::After),
+            Some((None, 2))
+        );
+        assert_eq!(
+            drop_target(&t.cols, t.col2, t.col1, Zone::Before),
+            Some((None, 0))
+        );
+        // A request or folder cannot become a sibling of a collection.
+        assert_eq!(drop_target(&t.cols, t.a, t.col1, Zone::Before), None);
+        assert_eq!(drop_target(&t.cols, t.folder, t.col2, Zone::After), None);
+    }
+
+    #[test]
+    fn zone_at_splits_rows() {
+        assert_eq!(zone_at(0.1, true), Zone::Before);
+        assert_eq!(zone_at(0.5, true), Zone::Into);
+        assert_eq!(zone_at(0.9, true), Zone::After);
+        assert_eq!(zone_at(0.4, false), Zone::Before);
+        assert_eq!(zone_at(0.6, false), Zone::After);
+    }
+
+    #[test]
+    fn drop_target_rejects_no_op_positions() {
+        let mut t = dnd_tree();
+        set_expanded(&mut t.cols, t.child_folder, false);
+        // F = [A, B, G]
+        assert_eq!(drop_target(&t.cols, t.b, t.a, Zone::After), None);
+        assert_eq!(
+            drop_target(&t.cols, t.b, t.child_folder, Zone::Before),
+            None
+        );
+        assert_eq!(drop_target(&t.cols, t.b, t.b, Zone::Before), None);
+        assert_eq!(
+            drop_target(&t.cols, t.b, t.child_folder, Zone::After),
+            Some((Some(t.folder), 3))
+        );
+        // Collections [C1, C2].
+        assert_eq!(drop_target(&t.cols, t.col1, t.col2, Zone::Before), None);
+        assert_eq!(drop_target(&t.cols, t.col2, t.col1, Zone::After), None);
+        // Last child dropped into its own parent stays where it is.
+        assert_eq!(
+            drop_target(&t.cols, t.child_folder, t.folder, Zone::Into),
+            None
+        );
+    }
+
+    fn set_expanded(cols: &mut [Folder], id: NodeId, expanded: bool) {
+        for c in cols {
+            if c.id == id {
+                c.expanded = expanded;
+            }
+            for n in &mut c.items {
+                if let Node::Folder(f) = n {
+                    set_expanded(std::slice::from_mut(f), id, expanded);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drop_target_after_expanded_folder_means_first_child() {
+        let mut t = dnd_tree();
+        // Expanded folder with children: first child.
+        assert_eq!(
+            drop_target(&t.cols, t.other, t.folder, Zone::After),
+            Some((Some(t.folder), 0))
+        );
+        // Collapsed folder: after the folder in its parent.
+        set_expanded(&mut t.cols, t.folder, false);
+        assert_eq!(
+            drop_target(&t.cols, t.a, t.folder, Zone::After),
+            Some((Some(t.col1), 1))
+        );
+        set_expanded(&mut t.cols, t.folder, true);
+        // The folder's own first child dropped as first child changes nothing.
+        assert_eq!(drop_target(&t.cols, t.a, t.folder, Zone::After), None);
+        // A folder cannot become its own first child or go into a descendant.
+        assert_eq!(drop_target(&t.cols, t.folder, t.folder, Zone::After), None);
+        assert_eq!(
+            drop_target(&t.cols, t.folder, t.child_folder, Zone::After),
+            None
+        );
+        // Expanded collection with children: index 0 of the collection.
+        assert_eq!(
+            drop_target(&t.cols, t.c, t.col1, Zone::After),
+            Some((Some(t.col1), 0))
+        );
+        // Collections still reorder among themselves.
+        assert_eq!(drop_target(&t.cols, t.col2, t.col1, Zone::After), None);
+        assert_eq!(
+            drop_target(&t.cols, t.col1, t.col2, Zone::After),
+            Some((None, 2))
+        );
+    }
+
+    #[test]
+    fn drop_target_after_empty_expanded_folder_is_sibling_slot() {
+        let mut t = dnd_tree();
+        let empty = Folder::new_folder("Empty");
+        let empty_id = empty.id;
+        t.cols[0].items.push(Node::Folder(empty));
+        // C1 = [F, Other, Empty]
+        assert_eq!(
+            drop_target(&t.cols, t.a, empty_id, Zone::After),
+            Some((Some(t.col1), 3))
+        );
     }
 }

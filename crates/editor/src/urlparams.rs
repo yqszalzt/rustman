@@ -76,6 +76,7 @@ mod tests {
             key: key.to_owned(),
             value: value.to_owned(),
             description: description.to_owned(),
+            ..KeyValue::default()
         }
     }
 

@@ -2951,7 +2951,9 @@ dependencies = [
  "egui",
  "egui_kittest",
  "rfd",
+ "rustman-cookies",
  "rustman-core",
+ "rustman-curl",
  "rustman-editor",
  "rustman-engine",
  "rustman-panels",
@@ -2960,6 +2962,15 @@ dependencies = [
  "rustman-sidebar",
  "rustman-store",
  "rustman-ui-kit",
+ "winresource",
+]
+
+[[package]]
+name = "rustman-cookies"
+version = "0.1.0"
+dependencies = [
+ "rustman-core",
+ "url",
 ]
 
 [[package]]
@@ -2972,11 +2983,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustman-curl"
+version = "0.1.0"
+dependencies = [
+ "rustman-core",
+]
+
+[[package]]
 name = "rustman-editor"
 version = "0.1.0"
 dependencies = [
  "egui",
  "rustman-core",
+ "rustman-curl",
  "rustman-ui-kit",
  "serde_json",
 ]
@@ -2986,6 +3005,7 @@ name = "rustman-engine"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "rustman-cookies",
  "rustman-core",
  "ureq",
  "url",
@@ -2996,7 +3016,9 @@ name = "rustman-panels"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "rustman-cookies",
  "rustman-core",
+ "rustman-curl",
  "rustman-ui-kit",
 ]
 
@@ -3013,6 +3035,7 @@ name = "rustman-response"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "rustman-cookies",
  "rustman-core",
  "rustman-ui-kit",
 ]
@@ -3040,6 +3063,7 @@ name = "rustman-ui-kit"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "rfd",
  "rustman-core",
 ]
 
@@ -3487,10 +3511,12 @@ version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
+ "indexmap",
  "serde_core",
  "serde_spanned",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -3523,6 +3549,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -4425,6 +4457,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml",
+ "version_check",
 ]
 
 [[package]]

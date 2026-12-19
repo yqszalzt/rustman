@@ -35,10 +35,21 @@ pub enum Icon {
     Warning,
     Inbox,
     Package,
+    Clock,
+    Cookie,
+    File,
+    Upload,
+    Grip,
+    Columns,
+    Rows,
+    Braces,
+    Terminal,
+    Command,
+    Refresh,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 23] = [
+    pub const ALL: [Icon; 34] = [
         Icon::ChevronRight,
         Icon::ChevronDown,
         Icon::Folder,
@@ -62,6 +73,17 @@ impl Icon {
         Icon::Warning,
         Icon::Inbox,
         Icon::Package,
+        Icon::Clock,
+        Icon::Cookie,
+        Icon::File,
+        Icon::Upload,
+        Icon::Grip,
+        Icon::Columns,
+        Icon::Rows,
+        Icon::Braces,
+        Icon::Terminal,
+        Icon::Command,
+        Icon::Refresh,
     ];
 }
 
@@ -301,6 +323,90 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ]);
             pen.line(&[(3.5, 7.0), (12.0, 11.5), (20.5, 7.0)]);
             pen.line(&[(12.0, 11.5), (12.0, 21.5)]);
+        }
+        Icon::Clock => {
+            pen.circle(12.0, 12.0, 9.0);
+            pen.line(&[(12.0, 7.0), (12.0, 12.0), (15.8, 14.4)]);
+        }
+        Icon::Cookie => {
+            pen.circle(12.0, 12.0, 9.0);
+            pen.dot(8.5, 9.0, 1.1);
+            pen.dot(14.5, 14.5, 1.1);
+            pen.dot(9.0, 15.5, 0.9);
+        }
+        Icon::File => {
+            pen.closed(&[
+                (6.0, 3.0),
+                (14.0, 3.0),
+                (19.0, 8.0),
+                (19.0, 21.0),
+                (6.0, 21.0),
+            ]);
+            pen.line(&[(14.0, 3.0), (14.0, 8.0), (19.0, 8.0)]);
+        }
+        Icon::Upload => {
+            pen.line(&[(12.0, 15.0), (12.0, 3.5)]);
+            pen.line(&[(7.5, 8.0), (12.0, 3.5), (16.5, 8.0)]);
+            pen.line(&[(4.0, 16.5), (4.0, 20.0), (20.0, 20.0), (20.0, 16.5)]);
+        }
+        Icon::Grip => {
+            for (x, y) in [
+                (9.0, 6.0),
+                (15.0, 6.0),
+                (9.0, 12.0),
+                (15.0, 12.0),
+                (9.0, 18.0),
+                (15.0, 18.0),
+            ] {
+                pen.dot(x, y, 1.5);
+            }
+        }
+        Icon::Columns => {
+            pen.rounded_rect(3.0, 4.0, 18.0, 16.0, 2.0);
+            pen.line(&[(12.0, 4.0), (12.0, 20.0)]);
+        }
+        Icon::Rows => {
+            pen.rounded_rect(3.0, 4.0, 18.0, 16.0, 2.0);
+            pen.line(&[(3.0, 12.0), (21.0, 12.0)]);
+        }
+        Icon::Braces => {
+            pen.line(&[
+                (9.0, 3.5),
+                (7.0, 3.5),
+                (7.0, 10.0),
+                (4.0, 12.0),
+                (7.0, 14.0),
+                (7.0, 20.5),
+                (9.0, 20.5),
+            ]);
+            pen.line(&[
+                (15.0, 3.5),
+                (17.0, 3.5),
+                (17.0, 10.0),
+                (20.0, 12.0),
+                (17.0, 14.0),
+                (17.0, 20.5),
+                (15.0, 20.5),
+            ]);
+        }
+        Icon::Terminal => {
+            pen.rounded_rect(3.0, 4.0, 18.0, 16.0, 2.0);
+            pen.line(&[(7.0, 9.5), (10.5, 12.5), (7.0, 15.5)]);
+            pen.line(&[(12.5, 15.5), (17.0, 15.5)]);
+        }
+        Icon::Command => {
+            pen.line(&[(9.0, 6.0), (15.0, 6.0)]);
+            pen.line(&[(9.0, 18.0), (15.0, 18.0)]);
+            pen.line(&[(6.0, 9.0), (6.0, 15.0)]);
+            pen.line(&[(18.0, 9.0), (18.0, 15.0)]);
+            pen.circle(6.0, 6.0, 3.0);
+            pen.circle(18.0, 6.0, 3.0);
+            pen.circle(6.0, 18.0, 3.0);
+            pen.circle(18.0, 18.0, 3.0);
+        }
+        Icon::Refresh => {
+            pen.line(&arc(12.0, 12.0, 8.0, 8.0, -70.0, 200.0, 24));
+            pen.line(&[(3.2, 5.8), (4.5, 9.6), (8.4, 8.6)]);
         }
     }
 }

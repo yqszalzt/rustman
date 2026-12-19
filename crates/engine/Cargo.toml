@@ -10,3 +10,4 @@ rustman-core.workspace = true
 ureq.workspace = true
 base64.workspace = true
 url.workspace = true
+rustman-cookies.workspace = true
