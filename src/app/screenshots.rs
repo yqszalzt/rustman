@@ -50,7 +50,8 @@ pub(super) fn request_named(app: &App, name: &str) -> NodeId {
 }
 
 pub(super) fn json_response() -> ResponseData {
-    let body = r#"{"args":{},"data":"{\n  \"name\": \"Rustman\",\n  \"fast\": true\n}","headers":{"Accept":"*/*","Content-Type":"application/json","Host":"httpbin.org","User-Agent":"Rustman/0.2.0"},"json":{"fast":true,"name":"Rustman"},"origin":"203.0.113.7","url":"https://httpbin.org/post"}"#;
+    let body = r#"{"args":{},"data":"{\n  \"name\": \"Rustman\",\n  \"fast\": true\n}","headers":{"Accept":"*/*","Content-Type":"application/json","Host":"httpbin.org","User-Agent":"USER_AGENT"},"json":{"fast":true,"name":"Rustman"},"origin":"203.0.113.7","url":"https://httpbin.org/post"}"#
+        .replace("USER_AGENT", engine::USER_AGENT);
     ResponseData {
         status: 200,
         status_text: "OK".into(),
