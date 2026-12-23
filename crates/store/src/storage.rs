@@ -40,6 +40,14 @@ pub fn history_path(workspace_path: &Path) -> PathBuf {
     })
 }
 
+/// Encrypted history of a migration that has not been committed yet. It only counts once the
+/// workspace with the same key exists, so an abandoned attempt is never picked up.
+fn staged_history(history: &Path) -> PathBuf {
+    let mut name = history.as_os_str().to_owned();
+    name.push(".new");
+    name.into()
+}
+
 /// Explicit user exports contain plaintext. Never let a Save dialog accidentally
 /// replace the active vault, its history or its lock with an HTTP response or collection.
 pub fn write_export(workspace: &Path, destination: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -56,9 +64,11 @@ pub fn write_export(workspace: &Path, destination: &Path, bytes: &[u8]) -> Resul
     let lock = parent(workspace).join(".rustman.lock");
     let legacy = legacy_path(workspace);
     let old_history = legacy.as_deref().map(history_path);
+    let staged = staged_history(&history);
     for reserved in [
         Some(workspace),
         Some(&history),
+        Some(&staged),
         Some(&lock),
         legacy.as_deref(),
         old_history.as_deref(),
@@ -177,6 +187,7 @@ impl<T: DeserializeOwned> Disk<T> {
         }
     }
 
+    /// The value and its exact stored bytes, unless the file is missing.
     fn decode(
         self,
         vault: &Vault,
@@ -198,7 +209,7 @@ impl<T: DeserializeOwned> Disk<T> {
                 let data = serde_json::from_slice(&bytes).map_err(|_| {
                     format!("Could not decode {kind}. The file was left unchanged.")
                 })?;
-                Ok((data, None))
+                Ok((data, Some(bytes)))
             }
         }
     }
@@ -214,7 +225,7 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// Migrate only once. History moves first and the workspace is the commit point.
+/// Migrate only once. The encrypted workspace under its new name is the commit point.
 /// A later downgrade can create new plain files which must never be merged back.
 fn source_paths(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     let active_history = history_path(path);
@@ -239,6 +250,38 @@ fn source_paths(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((path.to_owned(), active_history))
 }
 
+/// Removes a plaintext original once the vault holds the same bytes. Anything else was written
+/// by an older version after the migration and belongs to the user.
+fn remove_migrated(old: &Path, stored: Option<&Plaintext>) -> Result<(), String> {
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let current = match fs::read(old) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        // After the next save the original could no longer be recognized and would stay forever.
+        Err(e) => {
+            return Err(format!(
+                "Could not check the old file {}. Close programs that use it and retry. {e}",
+                old.display()
+            ))
+        }
+    };
+    if *stored != current {
+        return Ok(());
+    }
+    // Make the renames durable first. Not every file system supports this.
+    #[cfg(unix)]
+    let _ = File::open(parent(old)).and_then(|dir| dir.sync_all());
+    fs::remove_file(old).map_err(|e| {
+        format!(
+            "Your data is encrypted, but the old unencrypted file could not be removed. \
+             Delete {} and retry. {e}",
+            old.display()
+        )
+    })
+}
+
 fn open_with(path: &Path, unlock: Unlock<'_>, store: &impl KeyStore) -> Result<Opened, OpenError> {
     let dir = parent(path);
     fs::create_dir_all(dir).map_err(|e| format!("Could not create workspace directory. {e}"))?;
@@ -253,9 +296,20 @@ fn open_with(path: &Path, unlock: Unlock<'_>, store: &impl KeyStore) -> Result<O
         format!("Could not lock this workspace. Close any other Rustman window and retry. {e}")
     })?;
     let (ws_file, history_file) = source_paths(path)?;
-    let ws = Disk::read(&ws_file, WORKSPACE)?;
-    let history = Disk::read(&history_file, HISTORY)?;
+    let ws = Disk::<Workspace>::read(&ws_file, WORKSPACE)?;
+    let mut history = Disk::<Vec<HistoryEntry>>::read(&history_file, HISTORY)?;
     let target_history = history_path(path);
+    let staged = staged_history(&target_history);
+    // Migration stopped after its commit point, before the history got its final name.
+    let mut finish_history = false;
+    if legacy_path(path).is_some() && ws_file == path && matches!(history, Disk::Missing) {
+        if let Disk::Encrypted(e) = Disk::<Vec<HistoryEntry>>::read(&staged, HISTORY)? {
+            if ws.key() == Some(e.key) {
+                history = Disk::Encrypted(e);
+                finish_history = true;
+            }
+        }
+    }
     if legacy_path(path).is_some() {
         if (ws_file == path && matches!(ws, Disk::Legacy(..)))
             || (history_file == target_history && matches!(history, Disk::Legacy(..)))
@@ -300,28 +354,54 @@ fn open_with(path: &Path, unlock: Unlock<'_>, store: &impl KeyStore) -> Result<O
 
     let missing_workspace = matches!(ws, Disk::Missing);
     let missing_history = matches!(history, Disk::Missing);
-    let (workspace, legacy_ws) = ws.decode(&vault, WORKSPACE, sample_workspace)?;
-    let (history, legacy_history) = history.decode(&vault, HISTORY, Vec::new)?;
+    let plain_workspace = matches!(ws, Disk::Legacy(..));
+    let plain_history = matches!(history, Disk::Legacy(..));
+    let (workspace, ws_bytes) = ws.decode(&vault, WORKSPACE, sample_workspace)?;
+    let (history, history_bytes) = history.decode(&vault, HISTORY, Vec::new)?;
     // Preserve the exact original bytes during migration, including unknown fields.
     // Authenticate both inputs before replacing either of them.
-    if let Some(bytes) = legacy_ws {
-        vault.write(&ws_file, WORKSPACE, bytes, true)?;
-    } else if missing_workspace {
-        vault.save(&ws_file, &workspace)?;
-    }
-    if let Some(bytes) = legacy_history {
-        vault.write(&history_file, HISTORY, bytes, true)?;
-    }
-    // Both files now contain authenticated data. A failed rename can be
-    // retried on startup without making a second key or a plaintext backup.
+    let seal = |file: &Path, kind: &str, bytes: &Option<Plaintext>| match bytes {
+        Some(bytes) => vault.write(file, kind, bytes.clone(), true),
+        None => Ok(()),
+    };
     let move_file = |source: &Path, dest: &Path| {
         fs::rename(source, dest).map_err(|e| format!("Could not move encrypted data. {e}"))
     };
-    if history_file != target_history && !missing_history {
-        move_file(&history_file, &target_history)?;
+    if ws_file != path && (plain_workspace || missing_workspace) {
+        // The old files stay complete and readable for 0.2.0 until both encrypted copies are
+        // on disk. Before the commit a restart begins again, after it a restart finishes.
+        seal(&staged, HISTORY, &history_bytes)?;
+        if missing_workspace {
+            vault.save(path, &workspace)?;
+        } else {
+            seal(path, WORKSPACE, &ws_bytes)?;
+        }
+        if !missing_history {
+            move_file(&staged, &target_history)?;
+        }
+    } else {
+        if plain_workspace {
+            seal(&ws_file, WORKSPACE, &ws_bytes)?;
+        } else if missing_workspace {
+            vault.save(&ws_file, &workspace)?;
+        }
+        if plain_history {
+            seal(&history_file, HISTORY, &history_bytes)?;
+        }
+        if finish_history {
+            move_file(&staged, &target_history)?;
+        }
+        // Builds before this one encrypted the old files in place and then renamed them.
+        if history_file != target_history && !missing_history {
+            move_file(&history_file, &target_history)?;
+        }
+        if ws_file != path {
+            move_file(&ws_file, path)?;
+        }
     }
-    if ws_file != path {
-        move_file(&ws_file, path)?;
+    if let Some(old) = legacy_path(path) {
+        remove_migrated(&old, ws_bytes.as_ref())?;
+        remove_migrated(&history_path(&old), history_bytes.as_ref())?;
     }
     Ok(Opened {
         workspace,

@@ -461,3 +461,206 @@ fn incompatible_version_or_history_from_another_vault_preserves_both_files() {
     assert_eq!(fs::read(&path).unwrap(), newer);
     assert_eq!(fs::read(&h).unwrap(), history);
 }
+
+/// A 0.2.0 data directory: the new workspace path and the two plaintext files with their bytes.
+struct OldData {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    files: [(PathBuf, Vec<u8>); 2],
+    ws: Workspace,
+    history: Vec<HistoryEntry>,
+}
+
+fn old_data() -> OldData {
+    let dir = tempdir().unwrap();
+    let (ws, history) = private_data();
+    let files = [
+        (
+            dir.path().join("workspace.json"),
+            serde_json::to_vec_pretty(&ws).unwrap(),
+        ),
+        (
+            dir.path().join("history.json"),
+            serde_json::to_vec(&history).unwrap(),
+        ),
+    ];
+    for (file, bytes) in &files {
+        fs::write(file, bytes).unwrap();
+    }
+    OldData {
+        path: dir.path().join("workspace.vault.json"),
+        dir,
+        files,
+        ws,
+        history,
+    }
+}
+
+impl OldData {
+    fn staged(&self) -> PathBuf {
+        staged_history(&history_path(&self.path))
+    }
+
+    fn assert_untouched(&self) {
+        for (file, bytes) in &self.files {
+            assert_eq!(&fs::read(file).unwrap(), bytes, "{}", file.display());
+        }
+    }
+
+    /// Opens the workspace and checks that all data arrived and no plaintext is left.
+    fn assert_migrated(&self, unlock: Unlock<'_>, store: &TestStore) {
+        let opened = open_with(&self.path, unlock, store).unwrap();
+        assert_eq!(opened.workspace, self.ws);
+        assert_eq!(opened.history, self.history);
+        assert_encrypted(&self.path);
+        let mut names: Vec<_> = fs::read_dir(self.dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                ".rustman.lock",
+                "history.vault.json",
+                "workspace.vault.json"
+            ]
+        );
+    }
+}
+
+#[test]
+fn failed_migration_leaves_both_plain_files_for_the_old_version() {
+    // Neither step before the commit may turn an old file into an envelope: 0.2.0 reads one as
+    // an empty workspace and overwrites it.
+    let old = old_data();
+    let store = TestStore::default();
+    // A directory in place of the staged file makes writing the history fail.
+    fs::create_dir_all(old.staged().join("blocked")).unwrap();
+    assert!(matches!(
+        open_with(&old.path, Unlock::System, &store),
+        Err(OpenError::Blocked(_))
+    ));
+    old.assert_untouched();
+    assert!(!old.path.exists() && !history_path(&old.path).exists());
+    fs::remove_dir_all(old.staged()).unwrap();
+    old.assert_migrated(Unlock::System, &store);
+}
+
+#[test]
+fn migration_stopped_before_the_commit_starts_again() {
+    let old = old_data();
+    let store = TestStore::default();
+    // The previous attempt used its own key and only got as far as the staged history.
+    let abandoned = Vault::system(&store, None).unwrap();
+    abandoned
+        .save_history(&old.staged(), &[history_entry("stale")])
+        .unwrap();
+    assert!(matches!(
+        open_with(&old.path, Unlock::Auto, &store),
+        Err(OpenError::Setup { existing: true, .. })
+    ));
+    old.assert_untouched();
+    old.assert_migrated(Unlock::System, &store);
+}
+
+#[test]
+fn migration_stopped_after_the_commit_is_finished() {
+    for history_in_place in [false, true] {
+        let old = old_data();
+        let store = TestStore::default();
+        let vault = Vault::system(&store, None).unwrap();
+        let encrypted_history = if history_in_place {
+            history_path(&old.path)
+        } else {
+            old.staged()
+        };
+        for (file, kind, bytes) in [
+            (&encrypted_history, HISTORY, &old.files[1].1),
+            (&old.path, WORKSPACE, &old.files[0].1),
+        ] {
+            vault
+                .write(file, kind, Zeroizing::new(bytes.clone()), true)
+                .unwrap();
+        }
+        old.assert_migrated(Unlock::Auto, &store);
+        assert_eq!(store.0.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn plain_files_changed_after_the_commit_are_kept() {
+    let old = old_data();
+    let store = TestStore::default();
+    let vault = Vault::system(&store, None).unwrap();
+    vault.save_history(&old.staged(), &old.history).unwrap();
+    vault.save(&old.path, &old.ws).unwrap();
+    // 0.2.0 ran before the migration was finished and saved something else.
+    fs::write(&old.files[0].0, br#"{"collections":[]}"#).unwrap();
+    let opened = open_with(&old.path, Unlock::Auto, &store).unwrap();
+    assert_eq!(opened.workspace, old.ws);
+    assert_eq!(opened.history, old.history);
+    assert_eq!(fs::read(&old.files[0].0).unwrap(), br#"{"collections":[]}"#);
+    assert!(!old.files[1].0.exists());
+}
+
+#[test]
+fn unreadable_original_is_reported_and_removed_on_retry() {
+    let old = old_data();
+    let store = TestStore::default();
+    let vault = Vault::system(&store, None).unwrap();
+    for (file, kind, bytes) in [
+        (history_path(&old.path), HISTORY, &old.files[1].1),
+        (old.path.clone(), WORKSPACE, &old.files[0].1),
+    ] {
+        vault
+            .write(&file, kind, Zeroizing::new(bytes.clone()), true)
+            .unwrap();
+    }
+    // Reading a directory fails like a file locked by another program does.
+    let (plain, bytes) = &old.files[0];
+    fs::remove_file(plain).unwrap();
+    fs::create_dir(plain).unwrap();
+    assert!(matches!(
+        open_with(&old.path, Unlock::Auto, &store),
+        Err(OpenError::Blocked(message)) if message.contains("workspace.json")
+    ));
+    fs::remove_dir(plain).unwrap();
+    fs::write(plain, bytes).unwrap();
+    old.assert_migrated(Unlock::Auto, &store);
+}
+
+#[test]
+fn staged_history_with_another_key_is_ignored() {
+    let old = old_data();
+    let store = TestStore::default();
+    let vault = Vault::system(&store, None).unwrap();
+    vault.save(&old.path, &old.ws).unwrap();
+    let other = Vault::system(&store, None).unwrap();
+    other
+        .save_history(&old.staged(), &[history_entry("foreign")])
+        .unwrap();
+    let opened = open_with(&old.path, Unlock::Auto, &store).unwrap();
+    assert_eq!(opened.workspace, old.ws);
+    assert!(opened.history.is_empty());
+    assert!(write_export(&old.path, &old.staged(), b"response").is_err());
+}
+
+#[test]
+fn migrating_only_one_of_the_files_works() {
+    for missing in [0, 1] {
+        let old = old_data();
+        let store = TestStore::default();
+        fs::remove_file(&old.files[missing].0).unwrap();
+        let opened = open_with(&old.path, Unlock::System, &store).unwrap();
+        if missing == 0 {
+            assert_eq!(opened.workspace.collections[0].name, "Sample API");
+            assert_eq!(opened.history, old.history);
+        } else {
+            assert_eq!(opened.workspace, old.ws);
+            assert!(opened.history.is_empty());
+        }
+        assert!(!old.files[0].0.exists() && !old.files[1].0.exists());
+        assert!(old.path.exists() && !old.staged().exists());
+    }
+}
