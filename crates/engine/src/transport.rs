@@ -143,7 +143,8 @@ impl Socket {
             };
             let wait = Timespec {
                 tv_sec: 0,
-                tv_nsec: wait.subsec_nanos().into(),
+                // Less than a second, so it fits the 32-bit field on Windows too.
+                tv_nsec: wait.subsec_nanos() as _,
             };
             match poll(&mut [PollFd::new(&self.stream, ready)], Some(&wait)) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
