@@ -14,9 +14,14 @@ use rustman_core::model::{
     ApiKeyLocation, Auth, AuthKind, BodyKind, Cookie, FieldKind, KeyValue, Method, RequestData,
     ResponseData, Settings,
 };
+use ureq::unversioned::{
+    resolver::DefaultResolver,
+    transport::{ConnectProxyConnector, Connector as _, RustlsConnector},
+};
 
 pub mod checks;
 pub mod extract;
+mod transport;
 
 pub type Vars = HashMap<String, String>;
 
@@ -303,7 +308,7 @@ pub struct RequestTask {
 
 impl RequestTask {
     pub fn new(settings: &Settings) -> Self {
-        let agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // Shutdown can interrupt established sockets, but not an OS connect or DNS lookup.
             .timeout_resolve(Some(Duration::from_secs(15)))
@@ -315,8 +320,13 @@ impl RequestTask {
                     .disable_verification(!settings.verify_tls)
                     .build(),
             )
-            .build()
-            .new_agent();
+            .build();
+        // ureq's default chain with a socket that can be interrupted on every platform.
+        let connector =
+            ().chain(ConnectProxyConnector::default())
+                .chain(transport::SocketConnector)
+                .chain(RustlsConnector::default());
+        let agent = ureq::Agent::with_parts(config, connector, DefaultResolver::default());
 
         Self {
             agent,

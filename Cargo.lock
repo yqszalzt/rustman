@@ -3421,6 +3421,7 @@ name = "rustman-engine"
 version = "0.2.0"
 dependencies = [
  "base64",
+ "rustix 1.1.6",
  "rustman-cookies",
  "rustman-core",
  "ureq",
