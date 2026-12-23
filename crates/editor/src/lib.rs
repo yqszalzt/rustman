@@ -1,5 +1,6 @@
 //! Request editor with URL and query params sync.
 
+mod checks_tab;
 pub mod extract_tab;
 pub mod urlparams;
 
@@ -11,21 +12,21 @@ use extract_tab::{count_active_rules, extract_tab};
 use rustman_core::{json, AuthKind, Body, BodyKind, Extraction, Method, RawLang, RequestItem};
 use rustman_curl::{looks_like_curl, parse_curl};
 use rustman_ui_kit::{
-    accent_button_sized, auth_editor, caption, card, code_editor, count_active, file_label,
-    ghost_button, human_size, icon_button, icon_text_button, icon_text_button_width, kv_table,
-    method_color, mix, muted, paint_icon, pal, pick_file, readable, segmented, semibold_font,
-    strong_text, tab_bar, Icon, KvOptions, ACCENT, DANGER, RADIUS_MD,
+    auth_editor, caption, card, code_editor, count_active, file_label, ghost_button, human_size,
+    icon_button, icon_text_button, kv_table, method_color, mix, muted, paint_icon, pal, pick_file,
+    readable, segmented, semibold_font, strong_text, tab_bar, Icon, KvOptions, ACCENT, DANGER,
+    RADIUS_MD,
 };
 use urlparams::{params_from_url, url_with_params};
 
 /// Height of the URL bar and its buttons.
-const URL_BAR_HEIGHT: f32 = 36.0;
+const URL_BAR_HEIGHT: f32 = 42.0;
 /// Size of the heading with the request name.
-const NAME_SIZE: f32 = 19.0;
+const NAME_SIZE: f32 = 18.0;
 /// Below this editor width the URL bar switches to its compact buttons.
 const COMPACT_WIDTH: f32 = 520.0;
 /// Below this editor width the Authorization tab is labelled "Auth".
-const NARROW_TABS_WIDTH: f32 = 400.0;
+const NARROW_TABS_WIDTH: f32 = 520.0;
 
 /// Tabs of the request editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -36,6 +37,7 @@ pub enum RequestTab {
     Headers,
     Body,
     Extract,
+    Checks,
 }
 
 /// Editor state kept between frames.
@@ -51,6 +53,7 @@ pub struct EditorOutput {
     pub send: bool,
     pub cancel: bool,
     pub copy_curl: bool,
+    pub recheck: bool,
     pub open_cookies: bool,
     /// (text, is_error) for a toast.
     pub message: Option<(String, bool)>,
@@ -64,19 +67,80 @@ pub fn show(
     in_flight: bool,
     inherit_hint: &str,
 ) -> EditorOutput {
+    show_with_path(
+        ui,
+        item,
+        state,
+        in_flight,
+        inherit_hint,
+        "",
+        Recheck::Unavailable,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Recheck {
+    Unavailable,
+    Ready,
+    Running,
+}
+
+pub fn show_with_path(
+    ui: &mut Ui,
+    item: &mut RequestItem,
+    state: &mut EditorState,
+    in_flight: bool,
+    inherit_hint: &str,
+    path: &str,
+    recheck: Recheck,
+) -> EditorOutput {
     let mut out = EditorOutput::default();
-
-    out.changed |= ui
-        .add(
-            TextEdit::singleline(&mut item.name)
-                .frame(Frame::NONE)
-                .font(semibold_font(ui, NAME_SIZE))
-                .text_color(pal(ui).strong)
-                .desired_width(f32::INFINITY),
-        )
-        .changed();
-    ui.add_space(2.0);
-
+    let p = pal(ui);
+    let width = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        if !path.is_empty() && width >= 480.0 {
+            rustman_ui_kit::icon(ui, Icon::FolderOpen, 16.0, p.muted);
+            let name = rustman_ui_kit::elided(
+                ui,
+                path,
+                egui::FontId::proportional(13.0),
+                p.muted,
+                width * 0.34,
+            );
+            let (rect, resp) = ui.allocate_exact_size(name.size(), Sense::hover());
+            ui.painter().galley(rect.min, name, p.muted);
+            resp.on_hover_text(path);
+            rustman_ui_kit::icon(ui, Icon::ChevronRight, 12.0, p.muted);
+        }
+        let curl_width = if width > 560.0 {
+            rustman_ui_kit::icon_text_button_width(ui, "Copy cURL")
+        } else {
+            28.0
+        };
+        let edit_width = (ui.available_width() - curl_width - 10.0).max(64.0);
+        out.changed |= ui
+            .add_sized(
+                vec2(edit_width, 28.0),
+                TextEdit::singleline(&mut item.name)
+                    .frame(Frame::NONE)
+                    .font(semibold_font(ui, NAME_SIZE))
+                    .hint_text("Request name")
+                    .text_color(p.strong)
+                    .desired_width(edit_width),
+            )
+            .on_hover_text("Rename request")
+            .changed();
+        let copy = if width > 560.0 {
+            icon_text_button(ui, Icon::Code, "Copy cURL")
+        } else {
+            icon_button(ui, Icon::Code, "Copy as cURL")
+        };
+        out.copy_curl = copy
+            .on_hover_text("Copy the prepared command, including authorization")
+            .clicked();
+    });
+    ui.add_space(3.0);
     url_bar(ui, item, in_flight, &mut out);
     ui.add_space(4.0);
 
@@ -92,8 +156,37 @@ pub fn show(
         ),
         (RequestTab::Body, body_label(item.request.body.kind)),
         (RequestTab::Extract, extract_label(&item.request.extract)),
+        (
+            RequestTab::Checks,
+            with_count(
+                "Checks",
+                item.request.checks.iter().filter(|c| c.enabled).count(),
+            ),
+        ),
     ];
-    tab_bar(ui, &mut state.tab, &tabs);
+    if width < 375.0 || rustman_ui_kit::tab_bar_min_width(ui, &tabs) > width {
+        ui.horizontal(|ui| {
+            let selected = tabs
+                .iter()
+                .find(|(t, _)| *t == state.tab)
+                .map_or("Params", |(_, s)| s);
+            ComboBox::from_id_salt("request_tab")
+                .width(146.0)
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (value, label) in &tabs {
+                        ui.selectable_value(&mut state.tab, *value, label);
+                    }
+                });
+            if state.tab != RequestTab::Checks
+                && icon_text_button(ui, Icon::Check, "Checks").clicked()
+            {
+                state.tab = RequestTab::Checks;
+            }
+        });
+    } else {
+        tab_bar(ui, &mut state.tab, &tabs);
+    }
 
     let pane_height = ui.available_height();
     ScrollArea::vertical()
@@ -135,36 +228,77 @@ pub fn show(
             RequestTab::Extract => {
                 out.changed |= extract_tab(ui, &mut item.request.extract);
             }
+            RequestTab::Checks => {
+                out.changed |=
+                    checks_tab::checks_tab(ui, &mut item.request.checks, recheck, &mut out.recheck);
+            }
         });
 
     out
 }
 
-/// Method selector and URL field in one bordered unit, then Send (or Cancel) and "copy as cURL".
+/// Keep template variables distinct from the host, path and query while editing.
+fn url_job(url: &str, p: rustman_ui_kit::Palette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::monospace(14.0);
+    let mut rest = url;
+    while let Some((before, after)) = rest.split_once("{{") {
+        let Some((name, tail)) = after.split_once("}}") else {
+            break;
+        };
+        job.append(
+            before,
+            0.0,
+            egui::TextFormat::simple(font.clone(), p.strong),
+        );
+        let mut format = egui::TextFormat::simple(font.clone(), p.accent_text);
+        format.background = p.accent_soft;
+        job.append(
+            &rest[before.len()..before.len() + name.len() + 4],
+            0.0,
+            format,
+        );
+        rest = tail;
+    }
+    job.append(rest, 0.0, egui::TextFormat::simple(font, p.strong));
+    job
+}
+
+/// Method selector and URL field in one bordered unit, followed by Send or Cancel.
 fn url_bar(ui: &mut Ui, item: &mut RequestItem, in_flight: bool, out: &mut EditorOutput) {
     let p = pal(ui);
     let request = &mut item.request;
-    let mut pasted_curl = None;
     let url_id = ui.make_persistent_id("url");
     let focused = ui.memory(|m| m.has_focus(url_id));
+    // Parse the original clipboard command before a single-line text edit can alter
+    // it. A malformed command must never replace a saved URL or its query rows.
+    let pasted_curl = if focused {
+        ui.input_mut(|input| {
+            let index = input.events.iter().position(|event| {
+                matches!(event, egui::Event::Paste(text) if looks_like_curl(text) || text.trim() == "curl")
+            })?;
+            match input.events.remove(index) {
+                egui::Event::Paste(command) => Some(command),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
+
     let compact = ui.available_width() < COMPACT_WIDTH;
     let gap = 8.0;
-    let send_width = if compact { 72.0 } else { 92.0 };
-    let curl_width = if compact {
-        28.0
-    } else {
-        icon_text_button_width(ui, "cURL")
-    };
+    let send_width = if compact { 78.0 } else { 112.0 };
     let method_width = if compact { 86.0 } else { 100.0 };
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        let field_width = (ui.available_width() - send_width - curl_width - 2.0 * gap).max(120.0);
+        let field_width = (ui.available_width() - send_width - gap).max(120.0);
         let border = if focused { ACCENT } else { p.border_strong };
         let mut enter = false;
         Frame::new()
             .fill(p.input)
-            .stroke(Stroke::new(1.0, border))
+            .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(3, 3))
             .show(ui, |ui| {
@@ -174,9 +308,12 @@ fn url_bar(ui: &mut Ui, item: &mut RequestItem, in_flight: bool, out: &mut Edito
                     ui.spacing_mut().item_spacing.x = 4.0;
 
                     let before = request.method;
+                    let method_fill = mix(p.input, method_color(before), 0.14);
+                    let method_ink = readable(ui, method_color(before));
                     ui.scope(|ui| {
                         let widgets = &mut ui.visuals_mut().widgets;
-                        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        widgets.inactive.weak_bg_fill = method_fill;
+                        widgets.inactive.fg_stroke = Stroke::new(1.0_f32, method_ink);
                         widgets.inactive.bg_stroke = Stroke::NONE;
                         widgets.hovered.bg_stroke = Stroke::NONE;
                         widgets.active.bg_stroke = Stroke::NONE;
@@ -204,37 +341,22 @@ fn url_bar(ui: &mut Ui, item: &mut RequestItem, in_flight: bool, out: &mut Edito
                     });
                     out.changed |= request.method != before;
 
-                    let (divider, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
-                    ui.painter().vline(
-                        divider.center().x,
-                        divider.y_range(),
-                        Stroke::new(1.0, p.border_strong),
-                    );
-
+                    let mut layout = |ui: &Ui, buf: &dyn egui::TextBuffer, _: f32| {
+                        let job = url_job(buf.as_str(), p);
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
                     let url_resp = ui.add(
                         TextEdit::singleline(&mut request.url)
                             .id(url_id)
-                            .hint_text("Enter URL or paste text")
+                            .hint_text("Enter a URL or paste cURL")
+                            .layouter(&mut layout)
                             .font(TextStyle::Monospace)
                             .frame(Frame::new().inner_margin(Margin::symmetric(6, 4)))
                             .desired_width(ui.available_width()),
                     );
                     if url_resp.changed() {
                         out.changed = true;
-                        // The single-line field turns pasted newlines into spaces, so the curl
-                        // command is parsed from the original clipboard text.
-                        let paste = ui.input(|i| {
-                            i.events.iter().rev().find_map(|e| match e {
-                                egui::Event::Paste(text) => Some(text.clone()),
-                                _ => None,
-                            })
-                        });
-                        match paste.filter(|text| looks_like_curl(text)) {
-                            Some(text) => pasted_curl = Some(text),
-                            None => {
-                                request.params = params_from_url(&request.url, &request.params);
-                            }
-                        }
+                        request.params = params_from_url(&request.url, &request.params);
                     }
                     enter = url_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 });
@@ -244,46 +366,58 @@ fn url_bar(ui: &mut Ui, item: &mut RequestItem, in_flight: bool, out: &mut Edito
         if in_flight {
             out.cancel = ui.add_sized(button_size, Button::new("Cancel")).clicked();
         } else {
-            let clicked = accent_button_sized(ui, "Send", button_size).clicked();
+            let clicked = rustman_ui_kit::send_button(ui, button_size).clicked();
             out.send = clicked || enter;
         }
-        let curl = if compact {
-            icon_button(ui, Icon::Code, "Copy as cURL")
-        } else {
-            icon_text_button(ui, Icon::Code, "cURL").on_hover_text("Copy as cURL")
-        };
-        out.copy_curl = curl.clicked();
     });
 
     if let Some(text) = pasted_curl {
+        out.send = false;
+        let previous_auth = item.request.auth.kind;
         match apply_curl(item, &text) {
             Ok(warnings) => {
+                out.changed = true;
                 let mut message = "Imported cURL command".to_owned();
                 if !warnings.is_empty() {
                     message.push_str(&format!(" ({} options ignored)", warnings.len()));
                 }
+                if previous_auth != AuthKind::None && item.request.auth.kind == AuthKind::None {
+                    message.push_str(". Previous auth disabled for the new URL.");
+                }
                 out.message = Some((message, false));
             }
             Err(error) => {
-                item.request.params = params_from_url(&item.request.url, &item.request.params);
                 out.message = Some((error, true));
             }
         }
     }
 }
 
-/// Replaces method, URL, headers, body (and Basic auth) of `item` with a pasted curl command.
+fn same_http_origin(previous: &str, next: &str) -> bool {
+    let origin = |text: &str| {
+        let url = url::Url::parse(text.trim()).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin())
+    };
+    previous == next || origin(previous).is_some_and(|old| Some(old) == origin(next))
+}
+
+/// Replaces the request fields supplied by a cURL command. A change of origin
+/// disables previous credentials, leaving them available in the auth editor.
 /// Returns the warnings about ignored options. `item` is unchanged on error.
 pub fn apply_curl(item: &mut RequestItem, text: &str) -> Result<Vec<String>, String> {
     let parsed = parse_curl(text)?;
     let request = parsed.request;
+    if request.auth.kind == AuthKind::Basic {
+        item.request.auth = request.auth;
+    } else if (item.request.auth.kind == AuthKind::Inherit || !item.request.url.trim().is_empty())
+        && !same_http_origin(&item.request.url, &request.url)
+    {
+        item.request.auth.kind = AuthKind::None;
+    }
     item.request.method = request.method;
     item.request.params = params_from_url(&request.url, &[]);
     item.request.url = request.url;
     item.request.headers = request.headers;
-    if request.auth.kind == AuthKind::Basic {
-        item.request.auth = request.auth;
-    }
     item.request.body = request.body;
     let unnamed = item.name.trim().is_empty() || item.name == "New Request";
     if unnamed && !parsed.name.is_empty() {
@@ -388,10 +522,38 @@ fn body_kind_selector(ui: &mut Ui, kind: &mut BodyKind) -> bool {
     *kind != before
 }
 
+fn raw_options(ui: &mut Ui, body: &mut Body) -> bool {
+    let before = body.raw_lang;
+    ComboBox::from_id_salt("raw_lang")
+        .width(108.0)
+        .selected_text(body.raw_lang.label())
+        .show_ui(ui, |ui| {
+            for lang in RawLang::ALL {
+                ui.selectable_value(&mut body.raw_lang, lang, lang.label());
+            }
+        });
+    if body.raw_lang == RawLang::Json && ghost_button(ui, "Beautify").clicked() {
+        if let Some(pretty) = json::pretty(&body.raw) {
+            body.raw = pretty;
+            return true;
+        }
+    }
+    body.raw_lang != before
+}
+
 fn body_tab(ui: &mut Ui, body: &mut Body, pane_height: f32) -> bool {
     let top = ui.cursor().top();
-    let mut changed = body_kind_selector(ui, &mut body.kind);
-    ui.add_space(4.0);
+    let wide = ui.available_width() >= 720.0;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= body_kind_selector(ui, &mut body.kind);
+        if wide && body.kind == BodyKind::Raw {
+            ui.add_space(4.);
+            ui.separator();
+            changed |= raw_options(ui, body);
+        }
+    });
+    ui.add_space(3.0);
 
     match body.kind {
         BodyKind::None => {
@@ -399,24 +561,9 @@ fn body_tab(ui: &mut Ui, body: &mut Body, pane_height: f32) -> bool {
             ui.label(RichText::new("This request does not have a body").color(muted(ui)));
         }
         BodyKind::Raw => {
-            ui.horizontal(|ui| {
-                let before = body.raw_lang;
-                ComboBox::from_id_salt("raw_lang")
-                    .width(120.0)
-                    .selected_text(body.raw_lang.label())
-                    .show_ui(ui, |ui| {
-                        for lang in RawLang::ALL {
-                            ui.selectable_value(&mut body.raw_lang, lang, lang.label());
-                        }
-                    });
-                changed |= body.raw_lang != before;
-                if body.raw_lang == RawLang::Json && ghost_button(ui, "Beautify").clicked() {
-                    if let Some(pretty) = json::pretty(&body.raw) {
-                        body.raw = pretty;
-                        changed = true;
-                    }
-                }
-            });
+            if !wide {
+                ui.horizontal(|ui| changed |= raw_options(ui, body));
+            }
             let is_json = body.raw_lang == RawLang::Json;
             let above = ui.cursor().top() - top;
             let rows = raw_editor_rows(ui, pane_height - above);
@@ -494,7 +641,7 @@ fn binary_picker(ui: &mut Ui, path: &mut String) -> bool {
                     tile,
                     CornerRadius::same(RADIUS_MD),
                     mix(p.bg, tint, 0.12),
-                    Stroke::new(1.0, mix(p.bg, tint, 0.35)),
+                    Stroke::new(1.0_f32, mix(p.bg, tint, 0.35)),
                     egui::StrokeKind::Inside,
                 );
                 let glyph = Rect::from_center_size(tile.center(), Vec2::splat(20.0));
@@ -567,6 +714,7 @@ mod tests {
             RequestTab::Headers,
             RequestTab::Body,
             RequestTab::Extract,
+            RequestTab::Checks,
         ];
         for tab in tabs {
             state.tab = tab;
@@ -741,6 +889,37 @@ mod tests {
     }
 
     #[test]
+    fn curl_replacement_disables_old_auth_when_the_destination_changes() {
+        for (next, keep) in [
+            ("https://API.example.test:443/users", true),
+            ("http://api.example.test/users", false),
+            ("https://api.example.test:8443/users", false),
+            ("https://elsewhere.test/", false),
+            ("{{base}}/users", false),
+        ] {
+            let mut item = RequestItem::new("Login");
+            item.request.url = "https://api.example.test/login".into();
+            item.request.auth.kind = AuthKind::Bearer;
+            item.request.auth.bearer_token = "old-token".into();
+            apply_curl(&mut item, &format!("curl {next}")).unwrap();
+            assert_eq!(
+                item.request.auth.kind,
+                if keep {
+                    AuthKind::Bearer
+                } else {
+                    AuthKind::None
+                }
+            );
+            assert_eq!(item.request.auth.bearer_token, "old-token");
+        }
+        let mut item = RequestItem::new("New Request");
+        apply_curl(&mut item, "curl https://example.test/").unwrap();
+        assert_eq!(item.request.auth.kind, AuthKind::None);
+        apply_curl(&mut item, "curl -u test:abc https://elsewhere.test/").unwrap();
+        assert_eq!(item.request.auth.kind, AuthKind::Basic);
+    }
+
+    #[test]
     fn apply_curl_error_leaves_item_unchanged() {
         let mut item = RequestItem::new("Keep");
         item.request.url = "https://old".to_owned();
@@ -748,5 +927,20 @@ mod tests {
         assert!(apply_curl(&mut item, "wget https://e.com").is_err());
         assert!(apply_curl(&mut item, "curl").is_err());
         assert_eq!(item, before);
+    }
+
+    #[test]
+    fn url_highlighting_preserves_text_with_unicode_and_incomplete_variables() {
+        let p = rustman_ui_kit::palette(true);
+        let text = "{{сайт}}/надпись?q={{ключ}}&next={{";
+        let job = url_job(text, p);
+        assert_eq!(job.text, text);
+        let vars: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == p.accent_soft)
+            .map(|s| &text[s.byte_range.clone()])
+            .collect();
+        assert_eq!(vars, ["{{сайт}}", "{{ключ}}"]);
     }
 }

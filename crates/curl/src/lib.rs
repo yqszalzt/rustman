@@ -600,6 +600,7 @@ impl State {
                 auth: self.auth.unwrap_or_default(),
                 body,
                 extract: Vec::new(),
+                checks: Vec::new(),
             },
             name,
             warnings: self.warnings,

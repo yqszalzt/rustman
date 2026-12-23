@@ -9,7 +9,7 @@ use rustman_ui_kit::Icon;
 
 use super::App;
 
-pub(super) const STATUS_BAR_HEIGHT: f32 = 26.0;
+pub(super) const STATUS_BAR_HEIGHT: f32 = 29.0;
 const ITEM_HEIGHT: f32 = 20.0;
 
 /// Whether the workspace is safely on disk.
@@ -121,6 +121,15 @@ impl App {
             .map_or("No environment", |e| e.name.as_str())
             .to_owned();
         let cookies = cookie_label(self.ws.cookies.len());
+        let protection = match self.vault.protection() {
+            rustman_store::storage::Protection::System => "system keyring",
+            rustman_store::storage::Protection::Password => "passphrase",
+        };
+        let details = format!(
+            "Workspace and history encrypted with {protection}\n{}\nClick to copy the path",
+            self.path.display()
+        );
+        let width = ui.available_width();
         let state = save_state(self.save_at, self.save_failed);
         let zoom = self.ws.settings.zoom_percent;
         let layout = self.ws.settings.layout;
@@ -131,15 +140,34 @@ impl App {
         let mut toggle_layout = false;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            open_env |=
-                status_item(ui, Lead::Icon(Icon::Globe), &env, "Manage environments").clicked();
-            open_cookies |= status_item(
-                ui,
-                Lead::Icon(Icon::Cookie),
-                &cookies,
-                "Open the cookie manager",
-            )
-            .clicked();
+            let vault = status_item(ui, Lead::Icon(Icon::Lock), "Encrypted", &details);
+            if vault.clicked() {
+                ui.ctx().copy_text(self.path.display().to_string());
+                self.toast_info("Workspace path copied");
+            }
+            if width > 740.0 {
+                let name = if env.chars().count() > 19 {
+                    format!("{}…", env.chars().take(18).collect::<String>())
+                } else {
+                    env.clone()
+                };
+                open_env |= status_item(
+                    ui,
+                    Lead::Icon(Icon::Globe),
+                    &name,
+                    &format!("{env}\nManage environments"),
+                )
+                .clicked();
+            }
+            if width > 555.0 {
+                open_cookies |= status_item(
+                    ui,
+                    Lead::Icon(Icon::Cookie),
+                    &cookies,
+                    "Open the cookie manager",
+                )
+                .clicked();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let (icon, tip) = match layout {
@@ -148,11 +176,50 @@ impl App {
                         (Icon::Columns, "Side by side layout: click for stacked")
                     }
                 };
-                let label = match layout {
-                    PaneLayout::Stacked => "Stacked",
-                    PaneLayout::SideBySide => "Side by side",
+                let window = ui.ctx().content_rect().size();
+                let sidebar = if self.ws.settings.sidebar_hidden || window.x < super::COMPACT_WINDOW
+                {
+                    0.
+                } else {
+                    self.sidebar_width
                 };
-                toggle_layout |= status_item(ui, Lead::Icon(icon), label, tip).clicked();
+                let fallback = layout == PaneLayout::SideBySide
+                    && window.x - sidebar < 2. * super::MIN_SIDE_PANE;
+                let compact = (fallback || layout == PaneLayout::Stacked)
+                    && window.y
+                        < super::MIN_STACK_HEIGHT
+                            + super::TAB_STRIP_HEIGHT
+                            + STATUS_BAR_HEIGHT
+                            + 52.;
+                let (icon, label, tip) = if compact {
+                    (
+                        Icon::Rows,
+                        "Compact",
+                        "Request and response share one pane at this window size",
+                    )
+                } else if fallback {
+                    (
+                        Icon::Rows,
+                        "Stacked",
+                        "Widen the window or hide the sidebar to use side by side",
+                    )
+                } else {
+                    (
+                        icon,
+                        match layout {
+                            PaneLayout::Stacked => "Stacked",
+                            PaneLayout::SideBySide => "Side by side",
+                        },
+                        tip,
+                    )
+                };
+                toggle_layout |= status_item(
+                    ui,
+                    Lead::Icon(icon),
+                    if width > 460.0 { label } else { "" },
+                    tip,
+                )
+                .clicked();
                 reset_zoom |= status_item(
                     ui,
                     Lead::None,

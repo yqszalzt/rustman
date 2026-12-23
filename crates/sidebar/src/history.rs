@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, CornerRadius, FontId, Galley, Id, Layout, Modal, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextStyle, Ui,
+    pos2, vec2, Align, CornerRadius, FontId, Galley, Id, Layout, Modal, Rect, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, TextStyle, Ui,
 };
 use rustman_core::{Folder, HistoryEntry, NodeId};
 use rustman_ui_kit::{
-    accent_button, caption, danger_button, elided, empty_state, human_duration, human_size,
-    method_color, method_short, mix, muted, pal, readable, semibold_font, status_color, title_text,
-    Icon, DANGER,
+    accent_button, caption, danger_button, elided, empty_state, human_duration, human_size, mix,
+    muted, paint_method_tag, pal, readable, semibold_font, status_color, title_text, Icon, DANGER,
 };
 
 use crate::{
@@ -19,7 +18,7 @@ use crate::{
 };
 use crate::{LEFT_PAD, METHOD_COLUMN, RIGHT_PAD};
 
-const HISTORY_ROW_HEIGHT: f32 = 40.0;
+const HISTORY_ROW_HEIGHT: f32 = 48.0;
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -173,19 +172,15 @@ fn history_row(
     paint_background(ui, &painter, rect, &resp, false);
 
     let x = rect.left() + LEFT_PAD;
-    let line1 = rect.top() + 14.0;
-    let line2 = rect.top() + 29.0;
-    let method = entry.request.method;
-    painter.text(
-        pos2(x + 1.0, line1),
-        Align2::LEFT_CENTER,
-        method_short(method),
-        FontId::monospace(10.5),
-        readable(ui, method_color(method)),
-    );
+    let line1 = rect.top() + 15.0;
+    let line2 = rect.top() + 33.0;
+    paint_method_tag(ui, &painter, pos2(x, line1), entry.request.method);
 
     let (status_text, status_tint) = match (entry.status, &entry.error) {
         (Some(code), _) => (code.to_string(), status_color(code)),
+        (None, Some(reason)) if matches!(reason.as_str(), "Cancelled" | "Interrupted") => {
+            (reason.clone(), p.muted)
+        }
         (None, Some(_)) => ("Error".to_owned(), DANGER),
         (None, None) => ("Pending".to_owned(), p.muted),
     };
@@ -206,7 +201,7 @@ fn history_row(
         pill_rect,
         CornerRadius::same((pill_size.y / 2.0).round().clamp(0.0, 255.0) as u8),
         mix(p.bg, status_tint, 0.16),
-        Stroke::new(1.0, mix(p.bg, status_tint, 0.40)),
+        Stroke::new(1.0_f32, mix(p.bg, status_tint, 0.40)),
         StrokeKind::Inside,
     );
     painter.galley(pill_rect.center() - galley.size() / 2.0, galley, p.text);
@@ -225,6 +220,9 @@ fn history_row(
     );
 
     let mut sub = relative_time(age_ms);
+    if let Some(summary) = entry.checks {
+        sub.push_str(&format!("  {}/{} passed", summary.passed, summary.total));
+    }
     if !entry.name.is_empty() {
         sub.push_str(" · ");
         sub.push_str(&entry.name);
@@ -234,7 +232,7 @@ fn history_row(
         &sub,
         TextStyle::Small.resolve(ui.style()),
         p.muted,
-        rect.right() - RIGHT_PAD - text_x,
+        pill_rect.left() - 8.0 - text_x,
     );
     painter.galley(
         pos2(text_x, line2 - sub_galley.size().y / 2.0),
@@ -255,6 +253,12 @@ fn history_row(
             (None, Some(error)) => ui.label(RichText::new(format!("Error: {error}")).color(DANGER)),
             (None, None) => ui.label("Status: pending"),
         };
+        if let Some(summary) = entry.checks {
+            ui.label(format!(
+                "{} of {} checks passed",
+                summary.passed, summary.total
+            ));
+        }
         ui.label(format!(
             "Time: {} · Size: {}",
             human_duration(entry.elapsed_ms),

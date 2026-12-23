@@ -44,11 +44,12 @@ pub(super) enum Command {
     Settings,
     ToggleTheme,
     ToggleLayout,
+    ToggleSidebar,
     ClearHistory,
 }
 
 impl Command {
-    pub(super) const ALL: [Command; 9] = [
+    pub(super) const ALL: [Command; 10] = [
         Command::NewRequest,
         Command::ImportCollection,
         Command::ImportCurl,
@@ -57,6 +58,7 @@ impl Command {
         Command::Settings,
         Command::ToggleTheme,
         Command::ToggleLayout,
+        Command::ToggleSidebar,
         Command::ClearHistory,
     ];
 
@@ -70,6 +72,7 @@ impl Command {
             Command::Settings => "Settings",
             Command::ToggleTheme => "Toggle theme",
             Command::ToggleLayout => "Toggle layout",
+            Command::ToggleSidebar => "Toggle sidebar",
             Command::ClearHistory => "Clear history",
         }
     }
@@ -84,6 +87,7 @@ impl Command {
             Command::Settings => Icon::Gear,
             Command::ToggleTheme => Icon::Moon,
             Command::ToggleLayout => Icon::Columns,
+            Command::ToggleSidebar => Icon::Sidebar,
             Command::ClearHistory => Icon::Trash,
         }
     }
@@ -262,10 +266,18 @@ impl App {
                     self.mark_dirty();
                 }
                 Command::ToggleLayout => self.toggle_layout(),
+                Command::ToggleSidebar => self.toggle_sidebar(ctx),
                 Command::ClearHistory => {
-                    self.history.clear();
-                    self.mark_history_dirty();
-                    self.toast_info("History cleared");
+                    if self.history.is_empty() {
+                        self.toast_info("History is empty");
+                    } else {
+                        if ctx.content_rect().width() < super::COMPACT_WINDOW {
+                            self.compact_sidebar = true;
+                        } else if self.ws.settings.sidebar_hidden {
+                            self.toggle_sidebar(ctx);
+                        }
+                        self.sidebar.confirm_clear_history();
+                    }
                 }
             },
         }
@@ -331,7 +343,7 @@ impl App {
                 ui.set_opacity(fade);
                 Frame::new()
                     .fill(p.window)
-                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
                     .corner_radius(CornerRadius::same(kit::RADIUS_LG + 2))
                     .shadow(shadow)
                     .show(ui, |ui| {
@@ -378,9 +390,8 @@ fn search_row(ui: &mut Ui, state: &mut PaletteState, p: &kit::Palette) -> bool {
                     TextEdit::singleline(&mut state.query)
                         .id(Id::new("rustman_palette_input"))
                         .hint_text("Search requests and commands…")
-                        .frame(Frame::NONE)
+                        .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 10)))
                         .font(FontId::proportional(16.0))
-                        .margin(Margin::symmetric(0, 10))
                         .desired_width(f32::INFINITY),
                 );
                 if state.just_opened {
@@ -416,7 +427,7 @@ fn results(
     let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     ScrollArea::vertical()
         .id_salt("rustman_palette_list")
-        .max_height(LIST_HEIGHT)
+        .max_height((ui.ctx().content_rect().height() * 0.88 - 116.).clamp(64., LIST_HEIGHT))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.add_space(6.0);
@@ -455,13 +466,8 @@ fn paint_row(ui: &Ui, rect: egui::Rect, entry: &Entry, selected: bool, p: &kit::
     let mut x = rect.left() + 22.0;
     match entry.method {
         Some(method) => {
-            let galley = painter.layout_no_wrap(
-                kit::method_short(method).to_owned(),
-                FontId::monospace(11.0),
-                kit::readable(ui, kit::method_color(method)),
-            );
-            painter.galley(pos2(x, mid - galley.size().y / 2.0), galley, p.text);
-            x += 46.0;
+            kit::paint_method_tag(ui, painter, pos2(x, mid), method);
+            x += kit::METHOD_TAG_WIDTH + 10.;
         }
         None => {
             let command = match entry.target {

@@ -16,6 +16,13 @@ const MIN_SIZE: [f32; 2] = [900.0, 560.0];
 /// The widest the sidebar can be dragged.
 const MAX_SIDEBAR: f32 = 520.0;
 
+/// Optional comma-separated screenshot prefixes for quick visual checks.
+fn selected(name: &str) -> bool {
+    std::env::var("RUSTMAN_SHOT_FILTER").map_or(true, |s| {
+        s.split(',').any(|prefix| name.starts_with(prefix.trim()))
+    })
+}
+
 fn shots_dir() -> PathBuf {
     std::env::var_os("RUSTMAN_SHOTS")
         .map(PathBuf::from)
@@ -43,7 +50,7 @@ pub(super) fn request_named(app: &App, name: &str) -> NodeId {
 }
 
 pub(super) fn json_response() -> ResponseData {
-    let body = r#"{"args":{},"data":"{\"name\": \"Rustman\", \"fast\": true}","headers":{"Accept":"*/*","Content-Type":"application/json","Host":"httpbin.org","User-Agent":"Rustman/0.1"},"json":{"fast":true,"name":"Rustman"},"origin":"203.0.113.7","url":"https://httpbin.org/post"}"#;
+    let body = r#"{"args":{},"data":"{\n  \"name\": \"Rustman\",\n  \"fast\": true\n}","headers":{"Accept":"*/*","Content-Type":"application/json","Host":"httpbin.org","User-Agent":"Rustman/0.2.0"},"json":{"fast":true,"name":"Rustman"},"origin":"203.0.113.7","url":"https://httpbin.org/post"}"#;
     ResponseData {
         status: 200,
         status_text: "OK".into(),
@@ -72,7 +79,13 @@ pub(super) fn open_with(
     let rt = app.tabs.entry(id).or_default();
     rt.editor.tab = tab;
     rt.generation = 1;
-    rt.result = result;
+    rt.result = result.map(|response| {
+        response.map(|mut response| {
+            let request = &tree::find_request(&app.ws.collections, id).unwrap().request;
+            engine::checks::evaluate(&mut response, &request.checks, &[]);
+            Arc::new(response)
+        })
+    });
     id
 }
 
@@ -156,6 +169,9 @@ fn shoot_driven(
     setup: impl FnOnce(&mut App),
     drive: impl FnOnce(&mut Harness<'_, App>),
 ) {
+    if !selected(name) {
+        return;
+    }
     setup(&mut app);
     // Setup opens tabs, which would show "Saving…" in the status bar.
     app.save_at = None;
@@ -209,7 +225,7 @@ fn screenshots() {
     });
     shoot("05-loading", sample_app("loading"), |app| {
         let id = open_with(app, "Update form", None, RequestTab::Body);
-        app.tabs.entry(id).or_default().in_flight = Some(1);
+        app.tabs.entry(id).or_default().in_flight = Some(InFlight::new(&app.ws, id, None));
     });
     shoot("06-collection-settings", sample_app("collection"), |app| {
         let id = app.ws.collections[0].id;
@@ -465,6 +481,149 @@ fn screenshots() {
             open_response_cookies(app);
         },
     );
+    shoot("29-checks", sample_app("checks"), |app| {
+        show_checks(app, true)
+    });
+    shoot("29b-checks-light", sample_app("checks-light"), |app| {
+        app.ws.settings.dark_mode = false;
+        show_checks(app, false);
+    });
+    shoot_sized(
+        "29c-checks-narrow",
+        MIN_SIZE,
+        sample_app("checks-narrow"),
+        |app| {
+            app.sidebar_width = MAX_SIDEBAR;
+            show_checks(app, true);
+        },
+    );
+    for (name, size) in [
+        ("30-find", SIZE),
+        ("30b-find-narrow", MIN_SIZE),
+        ("30c-find-light", SIZE),
+    ] {
+        shoot_sized(name, size, sample_app(name), |app| {
+            if size == MIN_SIZE {
+                app.sidebar_width = MAX_SIDEBAR;
+            }
+            app.ws.settings.dark_mode = !name.ends_with("light");
+            let id = open_with(
+                app,
+                "Create JSON",
+                Some(Ok(json_response())),
+                RequestTab::Body,
+            );
+            app.tabs
+                .get_mut(&id)
+                .unwrap()
+                .response
+                .find(Some("rustman".into()));
+        });
+    }
+    shoot("31-wide", sample_app("wide"), |app| {
+        app.ws.settings.sidebar_hidden = true;
+        app.ws.settings.layout = PaneLayout::SideBySide;
+        open_with(
+            app,
+            "Create JSON",
+            Some(Ok(json_response())),
+            RequestTab::Body,
+        );
+    });
+    shoot_sized(
+        "32-welcome-compact",
+        [520., 490.],
+        sample_app("welcome-compact"),
+        |_| {},
+    );
+    shoot_sized("33-compact", [480., 360.], sample_app("compact"), |app| {
+        app.ws.settings.layout = PaneLayout::SideBySide;
+        open_with(
+            app,
+            "Create JSON",
+            Some(Ok(json_response())),
+            RequestTab::Body,
+        );
+    });
+    for (name, response) in [("33b-tiny", false), ("33c-tiny-response", true)] {
+        shoot_sized(name, [450., 280.], sample_app(name), |app| {
+            let id = open_with(
+                app,
+                "Create JSON",
+                Some(Ok(json_response())),
+                RequestTab::Body,
+            );
+            app.tabs.get_mut(&id).unwrap().compact_response = response;
+        });
+    }
+    shoot_prompt(
+        "34-encryption",
+        SIZE,
+        storage::OpenError::Setup {
+            existing: true,
+            error: None,
+        },
+    );
+    shoot_prompt(
+        "34b-encryption-narrow",
+        MIN_SIZE,
+        storage::OpenError::Setup {
+            existing: false,
+            error: Some("Could not access the system keyring.".into()),
+        },
+    );
+    shoot_prompt(
+        "35-unlock",
+        SIZE,
+        storage::OpenError::Password { failed: false },
+    );
+    const TINY: [f32; 2] = [450., 280.];
+    shoot_sized(
+        "36-compact-settings",
+        TINY,
+        sample_app("compact-settings"),
+        |app| {
+            app.settings_open = true;
+        },
+    );
+    shoot_sized(
+        "36b-compact-cookies",
+        TINY,
+        sample_app("compact-cookies"),
+        |app| {
+            fill_cookie_jar(app);
+            app.cookie_win.select_domain("httpbin.org");
+            app.cookie_win.open = true;
+        },
+    );
+    shoot_sized(
+        "36c-compact-environments",
+        TINY,
+        sample_app("compact-environments"),
+        |app| {
+            app.env_win.open = true;
+        },
+    );
+    shoot_sized(
+        "36d-compact-curl",
+        TINY,
+        sample_app("compact-curl"),
+        |app| {
+            app.curl_import.open = true;
+            app.curl_import.prefill(CURL_SAMPLE, None);
+        },
+    );
+    shoot_sized(
+        "36e-compact-palette",
+        TINY,
+        sample_app("compact-palette"),
+        |app| {
+            app.palette.open_now();
+        },
+    );
+    shoot("37-empty-checks", sample_app("new-checks"), |app| {
+        open_with(app, "Update form", None, RequestTab::Checks);
+    });
     // A request is dragged over the lower edge of "Create JSON": an insertion line shows.
     let dragged = Cell::new(None);
     shoot_driven(
@@ -480,7 +639,7 @@ fn screenshots() {
             );
             dragged.set(Some(request_named(app, "Bearer")));
         },
-        |harness| drag_over(harness, &dragged, egui::pos2(150.0, 266.0)),
+        |harness| drag_over(harness, &dragged, egui::pos2(150.0, 278.0)),
     );
     // A request is dragged over a folder: the folder is outlined.
     shoot_driven(
@@ -497,8 +656,60 @@ fn screenshots() {
             );
             dragged.set(Some(request_named(app, "Update form")));
         },
-        |harness| drag_over(harness, &dragged, egui::pos2(150.0, 306.0)),
+        |harness| drag_over(harness, &dragged, egui::pos2(150.0, 363.0)),
     );
+}
+
+fn show_checks(app: &mut App, failure: bool) {
+    if failure {
+        let id = request_named(app, "Create JSON");
+        let req = &mut tree::find_request_mut(&mut app.ws.collections, id)
+            .unwrap()
+            .request;
+        req.checks.insert(
+            1,
+            rustman_core::Check {
+                expected: "200".into(),
+                ..rustman_core::Check::new(rustman_core::CheckKind::Latency)
+            },
+        );
+    }
+    let id = open_with(
+        app,
+        "Create JSON",
+        Some(Ok(json_response())),
+        RequestTab::Checks,
+    );
+    app.tabs.get_mut(&id).unwrap().response.select_checks();
+}
+
+fn shoot_prompt(name: &str, size: [f32; 2], reason: storage::OpenError) {
+    if !selected(name) {
+        return;
+    }
+    let mut prompt = startup::Prompt::default();
+    prompt.reason = Some(reason);
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::from(size))
+        .wgpu()
+        .build_ui_state(
+            |ui, prompt: &mut startup::Prompt| {
+                kit::apply_theme(ui.ctx(), true);
+                let rect = ui.ctx().content_rect();
+                let mut root = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                root.set_clip_rect(rect);
+                prompt.preview(&mut root);
+            },
+            prompt,
+        );
+    harness.run_steps(4);
+    let dir = shots_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    harness
+        .render()
+        .unwrap()
+        .save(dir.join(format!("{name}.png")))
+        .unwrap();
 }
 
 /// "Create JSON" on the Extract tab with four rules, one of them disabled.
@@ -622,6 +833,13 @@ pub(super) fn fill_history(app: &mut App, rows: &[(&str, i64, Option<u16>, Optio
             error: error.map(str::to_owned),
             elapsed_ms: 120,
             size: 2048,
+            checks: status.and_then(|_| {
+                let total = item.request.checks.iter().filter(|c| c.enabled).count();
+                (total > 0).then_some(rustman_core::CheckSummary {
+                    passed: total,
+                    total,
+                })
+            }),
             ..HistoryEntry::default()
         };
         app.history.push(entry);

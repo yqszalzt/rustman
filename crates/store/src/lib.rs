@@ -3,3 +3,5 @@
 pub mod sample;
 pub mod storage;
 pub mod tree;
+
+mod vault;

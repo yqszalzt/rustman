@@ -9,7 +9,9 @@ pub mod theme;
 pub mod widgets;
 
 pub use auth::auth_editor;
-pub use code::{code_editor, code_view, highlight_json, HIGHLIGHT_LIMIT};
+pub use code::{
+    code_editor, code_view, code_view_matches, highlight_json, CodeMatches, HIGHLIGHT_LIMIT,
+};
 pub use fonts::{
     font_definitions, install_fonts, semibold_family, semibold_font, strong_text, title_text,
     SEMIBOLD,
@@ -25,7 +27,8 @@ pub use widgets::{
     accent_button, accent_button_sized, caption, card, checkbox, checkbox_at, danger_button,
     divider, elided, empty_state, file_label, ghost_button, hover_amount, human_duration,
     human_size, icon_text_button, icon_text_button_width, input, keycap, method_badge,
-    method_short, pick_file, pill, radio, segmented, tab_bar,
+    method_short, paint_method_tag, pick_file, pill, radio, segmented, segmented_full, send_button,
+    tab_bar, tab_bar_min_width, METHOD_TAG_WIDTH,
 };
 
 #[cfg(test)]

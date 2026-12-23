@@ -1,6 +1,6 @@
 use rustman_core::{
-    new_id, Auth, AuthKind, Body, BodyKind, Environment, Folder, KeyValue, Method, Node,
-    RequestData, RequestItem, Settings, Workspace,
+    new_id, Auth, AuthKind, Body, BodyKind, Check, CheckKind, Environment, Folder, KeyValue,
+    Method, Node, RequestData, RequestItem, Settings, Workspace,
 };
 
 fn request(name: &str, request: RequestData) -> Node {
@@ -19,6 +19,7 @@ pub fn sample_workspace() -> Workspace {
             method: Method::Get,
             url: "{{baseUrl}}/get?hello=world".to_string(),
             params: vec![KeyValue::new("hello", "world")],
+            checks: vec![Check::new(CheckKind::Status)],
             ..RequestData::default()
         },
     ));
@@ -27,9 +28,22 @@ pub fn sample_workspace() -> Workspace {
         RequestData {
             method: Method::Post,
             url: "{{baseUrl}}/post".to_string(),
+            checks: vec![
+                Check::new(CheckKind::Status),
+                Check::new(CheckKind::HeaderContains),
+                Check {
+                    path: "json.name".into(),
+                    expected: "Rustman".into(),
+                    ..Check::new(CheckKind::JsonValue)
+                },
+            ],
             body: Body {
                 kind: BodyKind::Raw,
-                raw: r#"{"name": "Rustman", "fast": true}"#.to_string(),
+                raw: r#"{
+  "name": "Rustman",
+  "fast": true
+}"#
+                .to_string(),
                 ..Body::default()
             },
             ..RequestData::default()

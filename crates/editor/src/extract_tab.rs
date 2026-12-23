@@ -82,7 +82,7 @@ pub fn extract_tab(ui: &mut Ui, rules: &mut Vec<Extraction>) -> bool {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let p = pal(ui);
-            let line = Stroke::new(1.0, p.border);
+            let line = Stroke::new(1.0_f32, p.border);
             let width = cols.total();
             let variable_x = CHECK_W;
             let source_x = variable_x + cols.variable;
@@ -190,7 +190,7 @@ pub fn extract_tab(ui: &mut Ui, rules: &mut Vec<Extraction>) -> bool {
             ui.painter().rect_stroke(
                 outline,
                 CornerRadius::same(6),
-                Stroke::new(1.0, p.border),
+                Stroke::new(1.0_f32, p.border),
                 StrokeKind::Inside,
             );
         });
@@ -232,7 +232,12 @@ fn text_cell(
             background,
             Shape::Vec(vec![
                 Shape::rect_filled(frame, radius, p.input),
-                Shape::rect_stroke(frame, radius, Stroke::new(1.0, ACCENT), StrokeKind::Inside),
+                Shape::rect_stroke(
+                    frame,
+                    radius,
+                    Stroke::new(1.0_f32, ACCENT),
+                    StrokeKind::Inside,
+                ),
             ]),
         );
     } else if resp.hovered() && ui.is_enabled() {

@@ -339,6 +339,85 @@ impl Extraction {
     }
 }
 
+/// A declarative assertion evaluated once for each received HTTP response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    #[default]
+    Status,
+    Latency,
+    JsonValue,
+    JsonExists,
+    HeaderContains,
+    BodyContains,
+}
+
+impl CheckKind {
+    pub const ALL: [Self; 6] = [
+        Self::Status,
+        Self::Latency,
+        Self::JsonValue,
+        Self::JsonExists,
+        Self::HeaderContains,
+        Self::BodyContains,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Status => "Status is",
+            Self::Latency => "Time ≤ (ms)",
+            Self::JsonValue => "JSON equals",
+            Self::JsonExists => "JSON exists",
+            Self::HeaderContains => "Header contains",
+            Self::BodyContains => "Body contains",
+        }
+    }
+
+    pub fn uses_path(self) -> bool {
+        matches!(
+            self,
+            Self::JsonValue | Self::JsonExists | Self::HeaderContains
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub enabled: bool,
+    pub kind: CheckKind,
+    pub path: String,
+    pub expected: String,
+}
+
+impl Check {
+    pub fn new(kind: CheckKind) -> Self {
+        let expected = match kind {
+            CheckKind::Status => "2xx",
+            CheckKind::Latency => "500",
+            CheckKind::HeaderContains => "application/json",
+            _ => "",
+        };
+        Self {
+            enabled: true,
+            kind,
+            path: if kind == CheckKind::HeaderContains {
+                "Content-Type".into()
+            } else {
+                String::new()
+            },
+            expected: expected.into(),
+        }
+    }
+}
+
+/// Kept only in memory. An actual value might contain a secret from the response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckResult {
+    pub label: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
 /// Everything needed to send a request. Query params live inside `url`;
 /// `params` mirrors the enabled ones and also keeps the disabled ones.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -352,6 +431,8 @@ pub struct RequestData {
     pub body: Body,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extract: Vec<Extraction>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Check>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,7 +582,7 @@ impl Default for Cookie {
     }
 }
 
-/// One sent request (persisted in history.json).
+/// One sent request in the encrypted history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryEntry {
@@ -519,6 +600,23 @@ pub struct HistoryEntry {
     pub error: Option<String>,
     pub elapsed_ms: u64,
     pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<CheckSummary>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckSummary {
+    pub passed: usize,
+    pub total: usize,
+}
+
+impl CheckSummary {
+    pub fn from_results(results: &[CheckResult]) -> Option<Self> {
+        (!results.is_empty()).then(|| Self {
+            passed: results.iter().filter(|r| r.passed).count(),
+            total: results.len(),
+        })
+    }
 }
 
 impl Default for HistoryEntry {
@@ -534,6 +632,7 @@ impl Default for HistoryEntry {
             error: None,
             elapsed_ms: 0,
             size: 0,
+            checks: None,
         }
     }
 }
@@ -562,6 +661,7 @@ pub struct Settings {
     /// Record sent requests in the history.
     pub save_history: bool,
     pub layout: PaneLayout,
+    pub sidebar_hidden: bool,
     /// UI zoom in percent, valid 50..=200.
     pub zoom_percent: u16,
 }
@@ -577,6 +677,7 @@ impl Default for Settings {
             store_cookies: true,
             save_history: true,
             layout: PaneLayout::Stacked,
+            sidebar_hidden: false,
             zoom_percent: 100,
         }
     }
@@ -614,6 +715,7 @@ pub struct ResponseData {
     pub set_cookies: Vec<Cookie>,
     /// Number of redirects followed.
     pub redirects: u32,
+    pub checks: Vec<CheckResult>,
 }
 
 impl ResponseData {

@@ -1,6 +1,11 @@
 //! HTTP engine: variables, auth resolution, request preparation, execution and cURL export.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::BASE64_STANDARD;
@@ -10,6 +15,7 @@ use rustman_core::model::{
     ResponseData, Settings,
 };
 
+pub mod checks;
 pub mod extract;
 
 pub type Vars = HashMap<String, String>;
@@ -65,6 +71,8 @@ pub struct Prepared {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: PreparedBody,
+    /// A custom Auth API key name after variable expansion. Never forward it across origins.
+    pub api_key_header: Option<String>,
 }
 
 /// One field of a multipart body.
@@ -116,6 +124,7 @@ pub fn prepare(req: &RequestData, auth: &Auth, vars: &Vars) -> Result<Prepared, 
         })
         .collect();
 
+    let mut api_key_header = None;
     match auth.kind {
         AuthKind::Bearer => {
             let token = substitute(&auth.bearer_token, vars);
@@ -136,6 +145,7 @@ pub fn prepare(req: &RequestData, auth: &Auth, vars: &Vars) -> Result<Prepared, 
             if !name.is_empty() {
                 let value = substitute(&auth.api_key_value, vars);
                 add_unless_present(&mut headers, &name, value);
+                api_key_header = Some(name);
             }
         }
         _ => {}
@@ -209,6 +219,7 @@ pub fn prepare(req: &RequestData, auth: &Auth, vars: &Vars) -> Result<Prepared, 
     add_unless_present(&mut headers, "Accept", "*/*");
 
     Ok(Prepared {
+        api_key_header,
         method: req.method,
         url: parsed.to_string(),
         headers,
@@ -241,8 +252,17 @@ pub fn mime_for_path(path: &str) -> &'static str {
 }
 
 pub fn encode_multipart(parts: &[Part], boundary: &str) -> Result<Vec<u8>, String> {
+    multipart_with_progress(parts, boundary, &|| Ok(()))
+}
+
+fn multipart_with_progress(
+    parts: &[Part],
+    boundary: &str,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::new();
     for part in parts {
+        check()?;
         match part {
             Part::Text { name, value } => {
                 let name = name.replace('"', "%22");
@@ -254,7 +274,6 @@ pub fn encode_multipart(parts: &[Part], boundary: &str) -> Result<Vec<u8>, Strin
                 );
             }
             Part::File { name, path } => {
-                let bytes = read_file(path)?;
                 let name = name.replace('"', "%22");
                 let filename = file_name(path).replace('"', "%22");
                 let mime = mime_for_path(path);
@@ -264,7 +283,7 @@ pub fn encode_multipart(parts: &[Part], boundary: &str) -> Result<Vec<u8>, Strin
                     )
                     .as_bytes(),
                 );
-                out.extend_from_slice(&bytes);
+                append_file(path, &mut out, check)?;
                 out.extend_from_slice(b"\r\n");
             }
         }
@@ -273,141 +292,209 @@ pub fn encode_multipart(parts: &[Part], boundary: &str) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-pub fn execute(p: &Prepared, settings: &Settings, jar: &[Cookie]) -> Result<ResponseData, String> {
-    let mut hop_url = url::Url::parse(&p.url).map_err(|e| format!("Invalid URL: {e}"))?;
+/// A dedicated agent per send. Clones share a connection pool only within this send,
+/// so aborting one tab can never close another tab's connections.
+#[derive(Clone)]
+pub struct RequestTask {
+    agent: ureq::Agent,
+    settings: Settings,
+    cancelled: Arc<AtomicBool>,
+}
 
-    let mut headers = p.headers.clone();
-    let mut payload = match &p.body {
-        PreparedBody::None => None,
-        PreparedBody::Bytes(bytes) => Some(bytes.clone()),
-        PreparedBody::Multipart(parts) => {
-            let boundary = boundary();
-            let encoded = encode_multipart(parts, &boundary)?;
-            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-            headers.push((
-                "Content-Type".to_string(),
-                format!("multipart/form-data; boundary={boundary}"),
-            ));
-            Some(encoded)
+impl RequestTask {
+    pub fn new(settings: &Settings) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            // Shutdown can interrupt established sockets, but not an OS connect or DNS lookup.
+            .timeout_resolve(Some(Duration::from_secs(15)))
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(!settings.verify_tls)
+                    .build(),
+            )
+            .build()
+            .new_agent();
+
+        Self {
+            agent,
+            settings: settings.clone(),
+            cancelled: Arc::default(),
         }
-        PreparedBody::File(path) => Some(read_file(path)?),
-    };
-
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(if settings.timeout_secs == 0 {
-            None
-        } else {
-            Some(Duration::from_secs(settings.timeout_secs))
-        })
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .disable_verification(!settings.verify_tls)
-                .build(),
-        )
-        .build()
-        .new_agent();
-
-    let mut method = p.method;
-    let mut local_jar: Vec<Cookie> = jar.to_vec();
-    let mut set_cookies: Vec<Cookie> = Vec::new();
-    let mut redirects: u32 = 0;
-    let started = Instant::now();
-
-    loop {
-        let now = rustman_cookies::now_secs();
-        if redirects > 0
-            && settings.timeout_secs > 0
-            && started.elapsed() >= Duration::from_secs(settings.timeout_secs)
-        {
-            return Err("Request timed out".to_string());
-        }
-        let mut hop_headers = headers.clone();
-        if settings.send_cookies {
-            add_jar_cookies(&mut hop_headers, &local_jar, &hop_url, now);
-        }
-        let mut response = send_with(
-            &agent,
-            method,
-            hop_url.as_str(),
-            &hop_headers,
-            payload.clone(),
-        )
-        .map_err(|e| describe(&e))?;
-        let status = response.status();
-        let response_headers: Vec<(String, String)> = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_string(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        for (name, value) in &response_headers {
-            if !name.eq_ignore_ascii_case("set-cookie") {
-                continue;
-            }
-            if let Some(cookie) = rustman_cookies::parse_set_cookie(value, &hop_url, now) {
-                set_cookies.push(cookie.clone());
-                rustman_cookies::store(&mut local_jar, cookie, now);
-            }
-        }
-
-        let code = status.as_u16();
-        if settings.follow_redirects
-            && matches!(code, 301 | 302 | 303 | 307 | 308)
-            && redirects < MAX_REDIRECTS
-        {
-            let next = response_headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                .and_then(|(_, v)| hop_url.join(v.trim()).ok())
-                .filter(|u| matches!(u.scheme(), "http" | "https"));
-            if let Some(next) = next {
-                let drop_body =
-                    code == 303 || (matches!(code, 301 | 302) && method == Method::Post);
-                if drop_body {
-                    if method != Method::Head {
-                        method = Method::Get;
-                    }
-                    payload = None;
-                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-                }
-                if origin(&next) != origin(&hop_url) {
-                    headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("cookie")
-                    });
-                }
-                hop_url = next;
-                redirects += 1;
-                continue;
-            }
-        }
-
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_BODY_BYTES)
-            .read_to_vec()
-            .map_err(|e| describe(&e))?;
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        return Ok(ResponseData {
-            status: code,
-            status_text: status.canonical_reason().unwrap_or("").to_string(),
-            headers: response_headers,
-            body,
-            elapsed_ms,
-            final_url: hop_url.to_string(),
-            set_cookies,
-            redirects,
-        });
     }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.agent.clone().shutdown();
+    }
+
+    pub fn execute(&self, p: &Prepared, jar: &[Cookie]) -> Result<ResponseData, String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        let result = self.run(p, jar);
+        // A socket shutdown can look like successful EOF for a close-delimited body.
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        result
+    }
+
+    fn remaining(&self, started: Instant) -> Result<Option<Duration>, String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        match self.settings.timeout_secs {
+            0 => Ok(None),
+            seconds => Duration::from_secs(seconds)
+                .checked_sub(started.elapsed())
+                .filter(|t| !t.is_zero())
+                .map(Some)
+                .ok_or_else(|| "Request timed out".into()),
+        }
+    }
+
+    fn run(&self, p: &Prepared, jar: &[Cookie]) -> Result<ResponseData, String> {
+        let started = Instant::now();
+        let check = || self.remaining(started).map(|_| ());
+        let settings = &self.settings;
+        let mut hop_url = url::Url::parse(&p.url).map_err(|e| format!("Invalid URL: {e}"))?;
+
+        let mut headers = p.headers.clone();
+        let mut payload: Option<Cow<'_, [u8]>> = match &p.body {
+            PreparedBody::None => None,
+            PreparedBody::Bytes(bytes) => Some(Cow::Borrowed(bytes)),
+            PreparedBody::Multipart(parts) => {
+                let boundary = boundary();
+                let encoded = multipart_with_progress(parts, &boundary, &check)?;
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                headers.push((
+                    "Content-Type".to_string(),
+                    format!("multipart/form-data; boundary={boundary}"),
+                ));
+                Some(Cow::Owned(encoded))
+            }
+            PreparedBody::File(path) => {
+                let mut bytes = Vec::new();
+                append_file(path, &mut bytes, &check)?;
+                Some(Cow::Owned(bytes))
+            }
+        };
+
+        let mut method = p.method;
+        let mut local_jar = jar.to_vec();
+        let mut set_cookies: Vec<Cookie> = Vec::new();
+        let mut redirects: u32 = 0;
+
+        loop {
+            let now = rustman_cookies::now_secs();
+            // Each hop is a new ureq request. Only give it what remains of the original budget.
+            let remaining = self.remaining(started)?;
+            let mut hop_headers = headers.clone();
+            if settings.send_cookies {
+                add_jar_cookies(&mut hop_headers, &local_jar, &hop_url, now);
+            }
+            let mut response = send_with(
+                &self.agent,
+                method,
+                hop_url.as_str(),
+                &hop_headers,
+                payload.as_deref(),
+                remaining,
+            )
+            .map_err(|e| describe(&e))?;
+            let status = response.status();
+            let response_headers: Vec<(String, String)> = response
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect();
+            for (name, value) in &response_headers {
+                if !name.eq_ignore_ascii_case("set-cookie") {
+                    continue;
+                }
+                if let Some(cookie) = rustman_cookies::parse_set_cookie(value, &hop_url, now) {
+                    set_cookies.push(cookie.clone());
+                    rustman_cookies::store(&mut local_jar, cookie, now);
+                }
+            }
+
+            let code = status.as_u16();
+            if settings.follow_redirects
+                && matches!(code, 301 | 302 | 303 | 307 | 308)
+                && redirects < MAX_REDIRECTS
+            {
+                let next = response_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                    .and_then(|(_, v)| hop_url.join(v.trim()).ok())
+                    .filter(|u| matches!(u.scheme(), "http" | "https"));
+                if let Some(next) = next {
+                    let drop_body =
+                        code == 303 || (matches!(code, 301 | 302) && method == Method::Post);
+                    if drop_body {
+                        if method != Method::Head {
+                            method = Method::Get;
+                        }
+                        payload = None;
+                        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                    }
+                    if origin(&next) != origin(&hop_url) {
+                        headers.retain(|(k, _)| {
+                            ![
+                                "authorization",
+                                "proxy-authorization",
+                                "cookie",
+                                "x-api-key",
+                                "api-key",
+                                "host",
+                            ]
+                            .iter()
+                            .any(|name| k.eq_ignore_ascii_case(name))
+                                && !p
+                                    .api_key_header
+                                    .as_deref()
+                                    .is_some_and(|name| k.eq_ignore_ascii_case(name))
+                        });
+                    }
+                    hop_url = next;
+                    redirects += 1;
+                    continue;
+                }
+            }
+
+            let body = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_BODY_BYTES)
+                .read_to_vec()
+                .map_err(|e| describe(&e))?;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+            return Ok(ResponseData {
+                status: code,
+                status_text: status.canonical_reason().unwrap_or("").to_string(),
+                headers: response_headers,
+                body,
+                elapsed_ms,
+                final_url: hop_url.to_string(),
+                set_cookies,
+                redirects,
+                checks: Vec::new(),
+            });
+        }
+    }
+}
+
+pub fn execute(p: &Prepared, settings: &Settings, jar: &[Cookie]) -> Result<ResponseData, String> {
+    RequestTask::new(settings).execute(p, jar)
 }
 
 pub fn to_curl(p: &Prepared) -> String {
@@ -482,8 +569,27 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("Cannot read file {path}: {e}"))
+/// Append directly to the outgoing payload. Check cancellation between reads so a
+/// cancelled multipart upload doesn't keep loading every remaining file into RAM.
+fn append_file(
+    path: &str,
+    out: &mut Vec<u8>,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Read;
+    let error = |e| format!("Cannot read file {path}: {e}");
+    check()?;
+    let mut file = std::fs::File::open(path).map_err(error)?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        check()?;
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => out.extend_from_slice(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(error(e)),
+        }
+    }
 }
 
 fn origin(url: &url::Url) -> (String, Option<String>, Option<u16>) {
@@ -562,7 +668,8 @@ fn send_with(
     method: Method,
     url: &str,
     headers: &[(String, String)],
-    payload: Option<Vec<u8>>,
+    payload: Option<&[u8]>,
+    remaining: Option<Duration>,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     match method {
         Method::Post | Method::Put | Method::Patch => {
@@ -571,7 +678,10 @@ fn send_with(
                 Method::Patch => agent.patch(url),
                 _ => agent.post(url),
             };
-            let request = add_headers(request, headers);
+            let request = add_headers(request, headers)
+                .config()
+                .timeout_global(remaining)
+                .build();
             match payload {
                 Some(bytes) => request.send(bytes),
                 None => request.send_empty(),
@@ -584,7 +694,10 @@ fn send_with(
                 Method::Options => agent.options(url),
                 _ => agent.get(url),
             };
-            let request = add_headers(request, headers);
+            let request = add_headers(request, headers)
+                .config()
+                .timeout_global(remaining)
+                .build();
             match payload {
                 Some(bytes) => request.force_send_body().send(bytes),
                 None => request.call(),
@@ -719,6 +832,7 @@ mod tests {
 
     fn prepared(method: Method, url: String, body: PreparedBody) -> Prepared {
         Prepared {
+            api_key_header: None,
             method,
             url,
             headers: vec![],
@@ -1109,6 +1223,7 @@ mod tests {
     #[test]
     fn to_curl_simple_get() {
         let p = Prepared {
+            api_key_header: None,
             method: Method::Get,
             url: "http://h/".to_string(),
             headers: vec![],
@@ -1120,6 +1235,7 @@ mod tests {
     #[test]
     fn to_curl_post_with_header_and_escaped_body() {
         let p = Prepared {
+            api_key_header: None,
             method: Method::Post,
             url: "http://h/".to_string(),
             headers: vec![pair("A", "b")],
@@ -1134,6 +1250,7 @@ mod tests {
     #[test]
     fn to_curl_head() {
         let p = Prepared {
+            api_key_header: None,
             method: Method::Head,
             url: "http://h/".to_string(),
             headers: vec![],
@@ -1145,6 +1262,7 @@ mod tests {
     #[test]
     fn to_curl_multipart_fields() {
         let p = Prepared {
+            api_key_header: None,
             method: Method::Post,
             url: "http://h/".to_string(),
             headers: vec![],
@@ -1161,6 +1279,7 @@ mod tests {
         let (port, rx) =
             serve_once("HTTP/1.1 201 Created\r\nX-Test: yes\r\nContent-Length: 5\r\n\r\nhello");
         let p = Prepared {
+            api_key_header: None,
             method: Method::Post,
             url: format!("http://127.0.0.1:{port}/path"),
             headers: vec![],
@@ -1180,6 +1299,7 @@ mod tests {
     fn execute_delete_with_raw_body_sends_body() {
         let (port, rx) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         let p = Prepared {
+            api_key_header: None,
             method: Method::Delete,
             url: format!("http://127.0.0.1:{port}/item"),
             headers: vec![],
@@ -1196,6 +1316,7 @@ mod tests {
     fn execute_error_status_is_ok() {
         let (port, _rx) = serve_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         let p = Prepared {
+            api_key_header: None,
             method: Method::Get,
             url: format!("http://127.0.0.1:{port}/missing"),
             headers: vec![],
@@ -1210,6 +1331,7 @@ mod tests {
         let (port, _rx) =
             serve_once("HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n");
         let p = Prepared {
+            api_key_header: None,
             method: Method::Get,
             url: format!("http://127.0.0.1:{port}/start"),
             headers: vec![],
@@ -1254,6 +1376,7 @@ mod tests {
             listener.local_addr().expect("local addr").port()
         };
         let p = Prepared {
+            api_key_header: None,
             method: Method::Get,
             url: format!("http://127.0.0.1:{port}/"),
             headers: vec![],
@@ -1261,6 +1384,71 @@ mod tests {
         };
         let err = execute(&p, &Settings::default(), &[]).expect_err("execute fails");
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn cancelling_interrupts_an_open_socket_even_without_a_timeout() {
+        for partial_body in [false, true] {
+            let (listener, port) = bind();
+            let task = RequestTask::new(&Settings {
+                timeout_secs: 0,
+                ..Settings::default()
+            });
+            let worker = task.clone();
+            let (tx, rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let p = prepared(
+                    Method::Get,
+                    format!("http://127.0.0.1:{port}/slow"),
+                    PreparedBody::None,
+                );
+                tx.send(worker.execute(&p, &[])).unwrap();
+            });
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            assert!(read_request(&mut socket).contains("/slow"));
+            if partial_body {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc")
+                    .unwrap();
+            }
+            task.cancel();
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                Err("Cancelled".into())
+            );
+            // The server is still alive and never sent the rest of the response.
+            match socket.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                other => panic!("socket was not closed: {other:?}"),
+            }
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn pre_cancelled_request_never_connects() {
+        let (listener, port) = bind();
+        let task = RequestTask::new(&Settings::default());
+        task.cancel();
+        let p = prepared(
+            Method::Get,
+            format!("http://127.0.0.1:{port}/"),
+            PreparedBody::None,
+        );
+        assert_eq!(task.execute(&p, &[]), Err("Cancelled".into()));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -1529,6 +1717,85 @@ mod tests {
         let second = text(rx.recv().expect("second request"));
         assert!(second.starts_with("POST /next HTTP/1.1"));
         assert!(second.ends_with("payload"));
+    }
+
+    #[test]
+    fn redirect_keeps_custom_api_key_locally_but_never_forwards_it_to_another_origin() {
+        let (a, port_a) = bind();
+        let (b, port_b) = bind();
+        let rx_a = serve_script(
+            a,
+            vec![
+                redirect("302", "/local", ""),
+                redirect("307", &format!("http://127.0.0.1:{port_b}/remote"), ""),
+            ],
+        );
+        let rx_b = serve_script(b, vec![ok_response()]);
+        let mut request = req(&format!("http://127.0.0.1:{port_a}/start"));
+        request.headers = vec![
+            KeyValue::new("x-api-key", "another-key"),
+            KeyValue::new("X-Trace", "trace-id"),
+        ];
+        let auth = Auth {
+            kind: AuthKind::ApiKey,
+            api_key_location: ApiKeyLocation::Header,
+            api_key_name: "{{header}}".into(),
+            api_key_value: "test-key".into(),
+            ..Auth::default()
+        };
+        let prepared = prepare(&request, &auth, &vars(&[("header", "X-Workspace-Key")])).unwrap();
+        let resp = execute(&prepared, &Settings::default(), &[]).unwrap();
+        assert_eq!(resp.redirects, 2);
+        for _ in 0..2 {
+            let local = text(rx_a.recv().unwrap()).to_ascii_lowercase();
+            assert!(
+                local.contains("x-workspace-key: test-key")
+                    && local.contains("x-api-key: another-key")
+            );
+        }
+        let remote = text(rx_b.recv().unwrap()).to_ascii_lowercase();
+        assert!(!remote.contains("test-key") && !remote.contains("another-key"));
+        assert!(remote.contains("x-trace: trace-id"));
+    }
+
+    #[test]
+    fn redirects_and_uploads_share_one_request_timeout() {
+        let task = RequestTask::new(&Settings {
+            timeout_secs: 5,
+            ..Settings::default()
+        });
+        let start = Instant::now() - Duration::from_secs(3);
+        assert!(task.remaining(start).unwrap().unwrap() <= Duration::from_secs(2));
+        assert_eq!(
+            task.remaining(start - Duration::from_secs(2)),
+            Err("Request timed out".into())
+        );
+        let no_timeout = RequestTask::new(&Settings {
+            timeout_secs: 0,
+            ..Settings::default()
+        });
+        assert_eq!(no_timeout.remaining(start), Ok(None));
+        no_timeout.cancel();
+        assert_eq!(no_timeout.remaining(start), Err("Cancelled".into()));
+    }
+
+    #[test]
+    fn file_upload_observes_cancellation_between_reads() {
+        use std::cell::Cell;
+        let path = temp_file("cancel-binary", &vec![0x43; 256 * 1024]);
+        let mut payload = Vec::new();
+        let calls = Cell::new(0);
+        let read = append_file(path.to_str().unwrap(), &mut payload, &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() >= 3 {
+                Err("Cancelled".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        cleanup(&path);
+        assert_eq!(read, Err("Cancelled".into()));
+        assert!(!payload.is_empty() && payload.len() < 256 * 1024);
     }
 
     #[test]

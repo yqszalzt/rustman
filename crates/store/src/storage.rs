@@ -1,89 +1,88 @@
-use std::fs;
-use std::io::ErrorKind;
+//! Read both files before changing either. An authenticated file is never silently
+//! replaced by a sample workspace, even if the keyring is locked or the file is damaged.
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustman_core::{HistoryEntry, Workspace};
+use serde::{de::DeserializeOwned, Serialize};
+use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 use crate::sample::sample_workspace;
+use crate::vault::{Envelope, KeyInfo, KeyStore, SystemStore};
+pub use crate::vault::{Protection, Vault};
 
 pub const HISTORY_LIMIT: usize = 200;
 
 pub fn default_path() -> PathBuf {
     match directories::ProjectDirs::from("dev", "Rustman", "Rustman") {
-        Some(dirs) => dirs.data_dir().join("workspace.json"),
-        None => PathBuf::from("rustman-workspace.json"),
+        Some(dirs) => dirs.data_dir().join("workspace.vault.json"),
+        None => PathBuf::from("rustman-workspace.vault.json"),
     }
 }
 
-pub fn load(path: &Path) -> (Workspace, Option<String>) {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return (sample_workspace(), None),
-        Err(e) => {
-            let warning = match back_up(path, "workspace") {
-                Ok(backup) => format!(
-                    "Could not read workspace: {e}. A copy was saved to {}",
-                    backup.display()
-                ),
-                Err(_) => format!("Could not read workspace: {e}"),
-            };
-            return (sample_workspace(), Some(warning));
-        }
-    };
-    match serde_json::from_slice::<Workspace>(&bytes) {
-        Ok(ws) => (ws, None),
-        Err(_) => {
-            let warning = match back_up(path, "workspace") {
-                Ok(backup) => format!(
-                    "Workspace file was damaged and has been backed up to {}",
-                    backup.display()
-                ),
-                Err(e) => format!("Workspace file was damaged and could not be backed up: {e}"),
-            };
-            (sample_workspace(), Some(warning))
-        }
+// 0.2.0 deserializes an envelope as an empty workspace. Give the encrypted
+// files their own names so launching an older binary cannot overwrite them.
+fn legacy_path(path: &Path) -> Option<PathBuf> {
+    match path.file_name()?.to_str()? {
+        "workspace.vault.json" => Some(path.with_file_name("workspace.json")),
+        "rustman-workspace.vault.json" => Some(path.with_file_name("rustman-workspace.json")),
+        _ => None,
     }
 }
 
 pub fn history_path(workspace_path: &Path) -> PathBuf {
-    workspace_path.with_file_name("history.json")
+    workspace_path.with_file_name(if legacy_path(workspace_path).is_some() {
+        "history.vault.json"
+    } else {
+        "history.json"
+    })
 }
 
-pub fn load_history(path: &Path) -> (Vec<HistoryEntry>, Option<String>) {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return (Vec::new(), None),
-        Err(e) => {
-            let warning = match back_up(path, "history") {
-                Ok(backup) => format!(
-                    "Could not read history: {e}. A copy was saved to {}",
-                    backup.display()
-                ),
-                Err(_) => format!("Could not read history: {e}"),
-            };
-            return (Vec::new(), Some(warning));
-        }
+/// Explicit user exports contain plaintext. Never let a Save dialog accidentally
+/// replace the active vault, its history or its lock with an HTTP response or collection.
+pub fn write_export(workspace: &Path, destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let resolved = |path: &Path| {
+        path.canonicalize().unwrap_or_else(|_| {
+            let dir = parent(path);
+            dir.canonicalize()
+                .unwrap_or_else(|_| dir.to_path_buf())
+                .join(path.file_name().unwrap_or_default())
+        })
     };
-    match serde_json::from_slice::<Vec<HistoryEntry>>(&bytes) {
-        Ok(entries) => (entries, None),
-        Err(_) => {
-            let warning = match back_up(path, "history") {
-                Ok(backup) => format!(
-                    "History file was damaged and has been backed up to {}",
-                    backup.display()
-                ),
-                Err(e) => format!("History file was damaged and could not be backed up: {e}"),
-            };
-            (Vec::new(), Some(warning))
+    let output = resolved(destination);
+    let history = history_path(workspace);
+    let lock = parent(workspace).join(".rustman.lock");
+    let legacy = legacy_path(workspace);
+    let old_history = legacy.as_deref().map(history_path);
+    for reserved in [
+        Some(workspace),
+        Some(&history),
+        Some(&lock),
+        legacy.as_deref(),
+        old_history.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let private = resolved(reserved);
+        let same = output == private
+            || (cfg!(any(windows, target_os = "macos"))
+                && output.as_os_str().eq_ignore_ascii_case(private.as_os_str()));
+        #[cfg(unix)]
+        let same = same || {
+            use std::os::unix::fs::MetadataExt;
+            match (fs::metadata(destination), fs::metadata(reserved)) {
+                (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+                _ => false,
+            }
+        };
+        if same {
+            return Err("Choose a different file. Rustman uses this one for local storage.".into());
         }
     }
-}
-
-pub fn save_history(path: &Path, entries: &[HistoryEntry]) -> Result<(), String> {
-    let text =
-        serde_json::to_string(entries).map_err(|e| format!("Could not save history: {e}"))?;
-    write_atomic(path, &text, "Could not save history")
+    fs::write(destination, bytes).map_err(|e| format!("Could not save the file. {e}"))
 }
 
 pub fn push_history(entries: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
@@ -91,235 +90,298 @@ pub fn push_history(entries: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
     entries.truncate(HISTORY_LIMIT);
 }
 
-fn back_up(path: &Path, stem: &str) -> std::io::Result<PathBuf> {
-    let backup = path.with_file_name(format!("{stem}.corrupt-{}.json", unix_secs()));
-    fs::copy(path, &backup)?;
-    Ok(backup)
+pub struct Opened {
+    pub workspace: Workspace,
+    pub history: Vec<HistoryEntry>,
+    pub vault: Vault,
+    pub lock: File,
 }
 
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
+#[derive(Clone, Copy)]
+pub enum Unlock<'a> {
+    Auto,
+    System,
+    Password(&'a str),
 }
 
-pub fn save(path: &Path, ws: &Workspace) -> Result<(), String> {
-    let text =
-        serde_json::to_string_pretty(ws).map_err(|e| format!("Could not save workspace: {e}"))?;
-    write_atomic(path, &text, "Could not save workspace")
+#[derive(Debug)]
+pub enum OpenError {
+    Setup {
+        existing: bool,
+        error: Option<String>,
+    },
+    Password {
+        failed: bool,
+    },
+    Blocked(String),
 }
 
-fn write_atomic(path: &Path, text: &str, what: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{what}: {e}"))?;
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        Self::Blocked(message)
     }
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    fs::write(&tmp, text).map_err(|e| format!("{what}: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("{what}: {e}"))?;
-    Ok(())
+}
+
+type Plaintext = Zeroizing<Vec<u8>>;
+
+enum Disk<T> {
+    Missing,
+    Legacy(T, Plaintext),
+    Encrypted(Envelope),
+}
+
+const WORKSPACE: &str = "workspace";
+const HISTORY: &str = "history";
+
+impl<T: DeserializeOwned> Disk<T> {
+    fn read(path: &Path, kind: &str) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(e) => return Err(format!("Could not read {kind}. {e}")),
+        };
+        let invalid = || format!("Unrecognized or damaged {kind} file. Restore a copy and retry.");
+        if let Ok(envelope) = serde_json::from_slice::<Envelope>(&bytes) {
+            if envelope.rustman_vault != 1 {
+                return Err(format!(
+                    "Unsupported {kind} format. Open it with a compatible version of Rustman."
+                ));
+            }
+            return Ok(Self::Encrypted(envelope));
+        }
+        // Workspace has serde defaults. Without this guard, a damaged envelope could
+        // deserialize as an empty workspace and be overwritten on the next save.
+        let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let known = match kind {
+            WORKSPACE => {
+                json.get("collections").is_some_and(|c| c.is_array())
+                    && json.get("rustman_vault").is_none()
+                    && json.get("payload").is_none()
+            }
+            HISTORY => json.is_array(),
+            _ => false,
+        };
+        if !known {
+            return Err(invalid());
+        }
+        Ok(Self::Legacy(
+            serde_json::from_value(json).map_err(|_| invalid())?,
+            bytes,
+        ))
+    }
+
+    fn key(&self) -> Option<KeyInfo> {
+        match self {
+            Self::Encrypted(e) => Some(e.key),
+            _ => None,
+        }
+    }
+
+    fn decode(
+        self,
+        vault: &Vault,
+        kind: &str,
+        default: impl FnOnce() -> T,
+    ) -> Result<(T, Option<Plaintext>), OpenError> {
+        match self {
+            Self::Missing => Ok((default(), None)),
+            Self::Legacy(value, bytes) => Ok((value, Some(bytes))),
+            Self::Encrypted(e) => {
+                let bytes = vault
+                    .unseal(kind, &e)
+                    .map_err(|_| match vault.protection() {
+                        Protection::Password => OpenError::Password { failed: true },
+                        Protection::System => OpenError::Blocked(format!(
+                            "The {kind} file or its system key has changed. Check both and retry."
+                        )),
+                    })?;
+                let data = serde_json::from_slice(&bytes).map_err(|_| {
+                    format!("Could not decode {kind}. The file was left unchanged.")
+                })?;
+                Ok((data, None))
+            }
+        }
+    }
+}
+
+pub fn open(path: &Path, unlock: Unlock<'_>) -> Result<Opened, OpenError> {
+    open_with(path, unlock, &SystemStore)
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Migrate only once. History moves first and the workspace is the commit point.
+/// A later downgrade can create new plain files which must never be merged back.
+fn source_paths(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let active_history = history_path(path);
+    let exists = |p: &Path| {
+        p.try_exists()
+            .map_err(|e| format!("Could not inspect storage. {e}"))
+    };
+    if let Some(old) = legacy_path(path) {
+        if !exists(path)? {
+            let old_history = history_path(&old);
+            if exists(&active_history)? {
+                if exists(&old_history)? {
+                    return Err("Both old and encrypted history files exist without the matching workspace. Restore the matching files.".into());
+                }
+                return Ok((old, active_history));
+            }
+            if exists(&old)? || exists(&old_history)? {
+                return Ok((old, old_history));
+            }
+        }
+    }
+    Ok((path.to_owned(), active_history))
+}
+
+fn open_with(path: &Path, unlock: Unlock<'_>, store: &impl KeyStore) -> Result<Opened, OpenError> {
+    let dir = parent(path);
+    fs::create_dir_all(dir).map_err(|e| format!("Could not create workspace directory. {e}"))?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".rustman.lock"))
+        .map_err(|e| format!("Could not open workspace lock. {e}"))?;
+    lock.try_lock().map_err(|e| {
+        format!("Could not lock this workspace. Close any other Rustman window and retry. {e}")
+    })?;
+    let (ws_file, history_file) = source_paths(path)?;
+    let ws = Disk::read(&ws_file, WORKSPACE)?;
+    let history = Disk::read(&history_file, HISTORY)?;
+    let target_history = history_path(path);
+    if legacy_path(path).is_some() {
+        if (ws_file == path && matches!(ws, Disk::Legacy(..)))
+            || (history_file == target_history && matches!(history, Disk::Legacy(..)))
+        {
+            return Err(OpenError::Blocked(
+                "Expected encrypted files. Restore the matching workspace and history.".into(),
+            ));
+        }
+        if ws_file != path && history_file == target_history && ws.key().is_none() {
+            return Err(OpenError::Blocked(
+                "The matching encrypted workspace is missing. Restore it and retry.".into(),
+            ));
+        }
+    }
+    let existing = !matches!(ws, Disk::Missing) || !matches!(history, Disk::Missing);
+    if let (Some(a), Some(b)) = (ws.key(), history.key()) {
+        if a != b {
+            return Err(OpenError::Blocked(
+                "Workspace and history use different keys. Restore the matching files.".into(),
+            ));
+        }
+    }
+    // If migration was interrupted between atomic renames, the first encrypted
+    // file determines the key for the other file.
+    let key = ws.key().or_else(|| history.key());
+    let setup = |error| OpenError::Setup { existing, error };
+    let vault = match key {
+        Some(info) if info.protection == Protection::Password => match unlock {
+            Unlock::Password(password) => Vault::derive(info, password)?,
+            _ => return Err(OpenError::Password { failed: false }),
+        },
+        Some(info) => Vault::system(store, Some(info)).map_err(|e| {
+            format!("Unlock the system keyring on the original device, then retry. {e}")
+        })?,
+        None => match unlock {
+            Unlock::Auto if existing => return Err(setup(None)),
+            Unlock::Password(password) => Vault::password(password).map_err(|e| setup(Some(e)))?,
+            Unlock::Auto | Unlock::System => Vault::system(store, None)
+                .map_err(|e| setup(Some(format!("System keyring unavailable. {e}"))))?,
+        },
+    };
+
+    let missing_workspace = matches!(ws, Disk::Missing);
+    let missing_history = matches!(history, Disk::Missing);
+    let (workspace, legacy_ws) = ws.decode(&vault, WORKSPACE, sample_workspace)?;
+    let (history, legacy_history) = history.decode(&vault, HISTORY, Vec::new)?;
+    // Preserve the exact original bytes during migration, including unknown fields.
+    // Authenticate both inputs before replacing either of them.
+    if let Some(bytes) = legacy_ws {
+        vault.write(&ws_file, WORKSPACE, bytes, true)?;
+    } else if missing_workspace {
+        vault.save(&ws_file, &workspace)?;
+    }
+    if let Some(bytes) = legacy_history {
+        vault.write(&history_file, HISTORY, bytes, true)?;
+    }
+    // Both files now contain authenticated data. A failed rename can be
+    // retried on startup without making a second key or a plaintext backup.
+    let move_file = |source: &Path, dest: &Path| {
+        fs::rename(source, dest).map_err(|e| format!("Could not move encrypted data. {e}"))
+    };
+    if history_file != target_history && !missing_history {
+        move_file(&history_file, &target_history)?;
+    }
+    if ws_file != path {
+        move_file(&ws_file, path)?;
+    }
+    Ok(Opened {
+        workspace,
+        history,
+        vault,
+        lock,
+    })
+}
+
+impl Vault {
+    pub fn save(&self, path: &Path, ws: &Workspace) -> Result<(), String> {
+        self.save_data(path, WORKSPACE, ws)
+    }
+
+    pub fn save_history(&self, path: &Path, history: &[HistoryEntry]) -> Result<(), String> {
+        self.save_data(path, HISTORY, history)
+    }
+
+    fn save_data(
+        &self,
+        path: &Path,
+        kind: &str,
+        data: &(impl Serialize + ?Sized),
+    ) -> Result<(), String> {
+        let bytes =
+            serde_json::to_vec(data).map_err(|e| format!("Could not encode {kind}. {e}"))?;
+        self.write(path, kind, Zeroizing::new(bytes), false)
+    }
+
+    fn write(
+        &self,
+        path: &Path,
+        kind: &str,
+        mut bytes: Plaintext,
+        verify: bool,
+    ) -> Result<(), String> {
+        let original = verify.then(|| bytes.clone());
+        let sealed = self.seal(kind, &mut bytes)?;
+        let error = |e| format!("Could not save {kind}. {e}");
+        let dir = parent(path);
+        fs::create_dir_all(dir).map_err(error)?;
+        // NamedTempFile creates a unique owner-only file on Unix. Only encrypted
+        // data ever reaches that file, even if writing or renaming it fails.
+        let mut tmp = NamedTempFile::new_in(dir).map_err(error)?;
+        let encoded = serde_json::to_vec(&sealed).map_err(|e| e.to_string())?;
+        tmp.write_all(&encoded).map_err(error)?;
+        tmp.as_file().sync_all().map_err(error)?;
+        if let Some(original) = original {
+            let saved = fs::read(tmp.path()).map_err(error)?;
+            let envelope = serde_json::from_slice(&saved).map_err(|e| e.to_string())?;
+            if self.unseal(kind, &envelope)? != original {
+                return Err(format!(
+                    "Could not verify encrypted {kind}. The original is unchanged."
+                ));
+            }
+        }
+        tmp.persist(path).map_err(|e| error(e.error))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("rustman-store-{}-{}", std::process::id(), name));
-        if dir.exists() {
-            fs::remove_dir_all(&dir).expect("remove stale test directory");
-        }
-        dir
-    }
-
-    #[test]
-    fn save_then_load_roundtrip() {
-        let dir = test_dir("save_then_load_roundtrip");
-        let path = dir.join("workspace.json");
-        let ws = sample_workspace();
-        assert!(save(&path, &ws).is_ok());
-
-        let (loaded, warning) = load(&path);
-        assert_eq!(loaded, ws);
-        assert!(warning.is_none());
-        assert!(!dir.join("workspace.json.tmp").exists());
-    }
-
-    #[test]
-    fn missing_file_loads_sample() {
-        let path = test_dir("missing_file_loads_sample").join("nope.json");
-        let (ws, warning) = load(&path);
-        assert!(warning.is_none());
-        assert_eq!(ws.collections.len(), 1);
-        assert_eq!(ws.collections[0].name, "Sample API");
-    }
-
-    #[test]
-    fn corrupt_file_is_backed_up() {
-        let dir = test_dir("corrupt_file_is_backed_up");
-        fs::create_dir_all(&dir).expect("create test directory");
-        let path = dir.join("workspace.json");
-        fs::write(&path, "{not json").expect("write corrupt workspace");
-
-        let (ws, warning) = load(&path);
-        let message = warning.expect("warning for damaged file");
-        assert!(message.contains("backed up"), "{message}");
-        assert_eq!(ws.collections.len(), 1);
-        assert_eq!(ws.collections[0].name, "Sample API");
-
-        let backups = fs::read_dir(&dir)
-            .expect("read test directory")
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("workspace.corrupt-") && name.ends_with(".json")
-            })
-            .count();
-        assert_eq!(backups, 1);
-    }
-
-    #[test]
-    fn invalid_utf8_file_is_backed_up_not_overwritten() {
-        let dir = test_dir("invalid_utf8_file_is_backed_up_not_overwritten");
-        fs::create_dir_all(&dir).expect("create test directory");
-        let path = dir.join("workspace.json");
-        let bytes: [u8; 3] = [0xff, 0xfe, b'{'];
-        fs::write(&path, bytes).expect("write invalid workspace");
-
-        let (ws, warning) = load(&path);
-        let message = warning.expect("warning for damaged file");
-        assert!(message.contains("backed up"), "{message}");
-        let expected = sample_workspace();
-        let collection_names: Vec<&str> = ws.collections.iter().map(|c| c.name.as_str()).collect();
-        let expected_collection_names: Vec<&str> = expected
-            .collections
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect();
-        assert_eq!(collection_names, expected_collection_names);
-        let env_names: Vec<&str> = ws.environments.iter().map(|e| e.name.as_str()).collect();
-        let expected_env_names: Vec<&str> = expected
-            .environments
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(env_names, expected_env_names);
-
-        let backups: Vec<PathBuf> = fs::read_dir(&dir)
-            .expect("read test directory")
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|p| {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-                name.is_some_and(|n| n.starts_with("workspace.corrupt-") && n.ends_with(".json"))
-            })
-            .collect();
-        assert_eq!(backups.len(), 1);
-        let backed_up = fs::read(&backups[0]).expect("read backup");
-        assert_eq!(backed_up, bytes);
-    }
-
-    #[test]
-    fn unreadable_path_is_not_replaced_silently() {
-        let dir = test_dir("unreadable_path_is_not_replaced_silently");
-        fs::create_dir_all(&dir).expect("create test directory");
-        let (ws, warning) = load(&dir);
-        let message = warning.expect("warning for unreadable file");
-        assert!(
-            message.starts_with("Could not read workspace: "),
-            "{message}"
-        );
-        assert!(!message.contains("saved"), "{message}");
-        assert_eq!(ws.collections.len(), 1);
-    }
-
-    #[test]
-    fn save_creates_missing_parent_dirs() {
-        let path = test_dir("save_creates_missing_parent_dirs")
-            .join("a")
-            .join("b")
-            .join("workspace.json");
-        assert!(save(&path, &sample_workspace()).is_ok());
-        assert!(path.exists());
-    }
-
-    fn history_entry(name: &str) -> HistoryEntry {
-        HistoryEntry {
-            name: name.to_string(),
-            url: format!("https://e.com/{name}"),
-            status: Some(200),
-            elapsed_ms: 12,
-            size: 34,
-            ..HistoryEntry::default()
-        }
-    }
-
-    #[test]
-    fn history_missing_file_loads_empty() {
-        let path = test_dir("history_missing_file_loads_empty").join("history.json");
-        let (entries, warning) = load_history(&path);
-        assert!(entries.is_empty());
-        assert!(warning.is_none());
-    }
-
-    #[test]
-    fn history_corrupt_file_is_backed_up() {
-        let dir = test_dir("history_corrupt_file_is_backed_up");
-        fs::create_dir_all(&dir).expect("create test directory");
-        let path = dir.join("history.json");
-        fs::write(&path, "[{not json").expect("write corrupt history");
-
-        let (entries, warning) = load_history(&path);
-        let message = warning.expect("warning for damaged history");
-        assert!(message.contains("backed up"), "{message}");
-        assert!(entries.is_empty());
-
-        let backups = fs::read_dir(&dir)
-            .expect("read test directory")
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("history.corrupt-") && name.ends_with(".json")
-            })
-            .count();
-        assert_eq!(backups, 1);
-    }
-
-    #[test]
-    fn history_roundtrip() {
-        let dir = test_dir("history_roundtrip");
-        let path = dir.join("history.json");
-        let entries = vec![
-            history_entry("first"),
-            history_entry("second"),
-            history_entry("third"),
-        ];
-        assert!(save_history(&path, &entries).is_ok());
-
-        let (loaded, warning) = load_history(&path);
-        assert_eq!(loaded, entries);
-        assert!(warning.is_none());
-        assert!(!dir.join("history.json.tmp").exists());
-    }
-
-    #[test]
-    fn push_history_keeps_newest_limit() {
-        let mut entries = Vec::new();
-        for i in 0..205 {
-            push_history(&mut entries, history_entry(&format!("entry-{i}")));
-        }
-        assert_eq!(entries.len(), 200);
-        assert_eq!(entries[0].name, "entry-204");
-        assert_eq!(entries[199].name, "entry-5");
-    }
-
-    #[test]
-    fn history_path_is_sibling_of_workspace() {
-        let path = history_path(Path::new("/data/rustman/workspace.json"));
-        assert_eq!(path, Path::new("/data/rustman/history.json"));
-    }
-}
+mod tests;

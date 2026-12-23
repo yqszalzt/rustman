@@ -118,6 +118,97 @@ enum EnvAction {
     Delete(NodeId),
 }
 
+fn env_list(
+    ui: &mut egui::Ui,
+    state: &EnvWindowState,
+    envs: &[Environment],
+    active: Option<NodeId>,
+    compact: bool,
+) -> Option<EnvAction> {
+    let mut action = None;
+
+    if compact {
+        ui.horizontal(|ui| {
+            let selected = state
+                .selected
+                .and_then(|id| envs.iter().find(|e| e.id == id))
+                .map_or("Select environment", |e| e.name.as_str());
+            egui::ComboBox::from_id_salt("env_selector")
+                .selected_text(selected)
+                .truncate()
+                .width((ui.available_width() - 108.).max(96.))
+                .show_ui(ui, |ui| {
+                    for env in envs.iter() {
+                        if ui
+                            .selectable_label(state.selected == Some(env.id), &env.name)
+                            .clicked()
+                        {
+                            action = Some(EnvAction::Select(env.id));
+                        }
+                    }
+                });
+            if accent_button(ui, "+ New").clicked() {
+                action = Some(EnvAction::New);
+            }
+        });
+        ui.add_space(4.);
+    } else {
+        egui::Panel::left("rustman_env_list")
+            .resizable(false)
+            .exact_size(ENV_LIST_WIDTH)
+            .frame(Frame::new().inner_margin(Margin {
+                left: 0,
+                right: 10,
+                top: 2,
+                bottom: 0,
+            }))
+            .show_inside(ui, |ui| {
+                let new_size = vec2(ui.available_width(), HEIGHT_MD);
+                if accent_button_sized(ui, "+ New environment", new_size).clicked() {
+                    action = Some(EnvAction::New);
+                }
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt("rustman_env_list_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for env in envs.iter() {
+                                let id = env.id;
+                                let trailing = if active == Some(id) {
+                                    Trailing::Dot(SUCCESS)
+                                } else {
+                                    Trailing::None
+                                };
+                                let response =
+                                    list_row(ui, state.selected == Some(id), &env.name, &trailing);
+                                if response.clicked() {
+                                    action = Some(EnvAction::Select(id));
+                                }
+                                response.context_menu(|ui| {
+                                    if ui.button("Set active").clicked() {
+                                        action = Some(EnvAction::SetActive(id));
+                                        ui.close();
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        action = Some(EnvAction::Duplicate(id));
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        action = Some(EnvAction::Delete(id));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    });
+            });
+    }
+
+    action
+}
+
 pub fn environments_window(
     ctx: &egui::Context,
     state: &mut EnvWindowState,
@@ -134,7 +225,7 @@ pub fn environments_window(
         .open(&mut open)
         .default_size(size)
         .default_pos(default_pos)
-        .min_size([520.0, 260.0])
+        .min_size(vec2(520.0, 260.0).min(size))
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -147,65 +238,11 @@ pub fn environments_window(
                     _ => envs.first().map(|e| e.id),
                 };
             }
-            let mut action = None;
-            egui::Panel::left("rustman_env_list")
-                .resizable(false)
-                .exact_size(ENV_LIST_WIDTH)
-                .frame(Frame::new().inner_margin(Margin {
-                    left: 0,
-                    right: 10,
-                    top: 2,
-                    bottom: 0,
-                }))
-                .show_inside(ui, |ui| {
-                    let new_size = vec2(ui.available_width(), HEIGHT_MD);
-                    if accent_button_sized(ui, "+ New environment", new_size).clicked() {
-                        action = Some(EnvAction::New);
-                    }
-                    ui.add_space(6.0);
-                    ScrollArea::vertical()
-                        .id_salt("rustman_env_list_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                for env in envs.iter() {
-                                    let id = env.id;
-                                    let trailing = if *active == Some(id) {
-                                        Trailing::Dot(SUCCESS)
-                                    } else {
-                                        Trailing::None
-                                    };
-                                    let response = list_row(
-                                        ui,
-                                        state.selected == Some(id),
-                                        &env.name,
-                                        &trailing,
-                                    );
-                                    if response.clicked() {
-                                        action = Some(EnvAction::Select(id));
-                                    }
-                                    response.context_menu(|ui| {
-                                        if ui.button("Set active").clicked() {
-                                            action = Some(EnvAction::SetActive(id));
-                                            ui.close();
-                                        }
-                                        if ui.button("Duplicate").clicked() {
-                                            action = Some(EnvAction::Duplicate(id));
-                                            ui.close();
-                                        }
-                                        if ui.button("Delete").clicked() {
-                                            action = Some(EnvAction::Delete(id));
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                            });
-                        });
-                });
+            let compact = ui.available_width() < 550.0;
+            let mut action = env_list(ui, state, envs, *active, compact);
             egui::CentralPanel::default()
                 .frame(Frame::new().inner_margin(Margin {
-                    left: 12,
+                    left: if compact { 0 } else { 12 },
                     right: 2,
                     top: 2,
                     bottom: 0,
@@ -262,12 +299,11 @@ pub fn environments_window(
                                 action = Some(EnvAction::Delete(env_id));
                             }
                             ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(
-                                    "Variables are referenced as {{name}} in URL, params, headers, auth and body.",
-                                )
-                                .color(muted(ui)),
-                            );
+                            if ui.available_height() >= 150.0 {
+                                let hint =
+                                    "Use {{name}} in the URL, headers, authorization or body.";
+                                ui.label(RichText::new(hint).color(muted(ui)));
+                            }
                             ui.add_space(2.0);
                             let opts = KvOptions {
                                 key_hint: "Variable",
@@ -370,9 +406,11 @@ fn settings_section(ui: &mut egui::Ui, title: &str, first: bool, rows: impl FnOn
 pub fn settings_window(ctx: &egui::Context, open: &mut bool, settings: &mut Settings) -> bool {
     let mut changed = false;
     let screen = ctx.content_rect();
-    let default_pos = (screen.center() - vec2(230.0, 200.0)).max(screen.min);
+    let default_pos = (screen.center() - vec2(214.0, 253.0)).max(screen.min);
     Window::new("Settings")
         .open(open)
+        .max_height((screen.height() - 80.).max(140.))
+        .vscroll(true)
         .default_pos(default_pos)
         .resizable(false)
         .collapsible(false)
@@ -387,7 +425,10 @@ pub fn settings_window(ctx: &egui::Context, open: &mut bool, settings: &mut Sett
                                 .suffix(" s"),
                         )
                         .changed();
-                    ui.label(RichText::new("0 = no timeout").color(muted(ui)));
+                    ui.label(RichText::new("0 = no overall limit").color(muted(ui)))
+                        .on_hover_text(
+                            "DNS resolution and connection setup keep their own time limits.",
+                        );
                 });
                 ui.end_row();
 
@@ -488,7 +529,8 @@ pub fn curl_import_window(ctx: &egui::Context, state: &mut CurlImportState) -> O
         return None;
     }
     let answer = Modal::new(Id::new("rustman_curl_import")).show(ctx, |ui| {
-        ui.set_width(540.0);
+        let screen = ctx.content_rect();
+        ui.set_width((screen.width() - 48.).clamp(280., 540.));
         let p = pal(ui);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -496,38 +538,43 @@ pub fn curl_import_window(ctx: &egui::Context, state: &mut CurlImportState) -> O
             modal_title(ui, "Import cURL");
         });
         ui.add_space(2.0);
-        ui.label(
+        ScrollArea::vertical()
+            .id_salt("import_curl_content")
+            .max_height((screen.height() - 126.).max(60.))
+            .show(ui, |ui| {
+                ui.label(
             RichText::new(
                 "Paste a curl command, for example from “Copy as cURL” in the browser DevTools.",
             )
             .color(p.muted),
         );
-        ui.add_space(8.0);
-        let text = ui.add(
-            TextEdit::multiline(&mut state.text)
-                .font(TextStyle::Monospace)
-                .margin(Margin::same(10))
-                .desired_rows(10)
-                .desired_width(f32::INFINITY)
-                .hint_text("Paste a curl command"),
-        );
-        after_curl_text_edit(state, text.changed());
-        if let Some(error) = &state.error {
-            ui.add_space(8.0);
-            let color = readable(ui, DANGER);
-            Frame::new()
-                .fill(mix(p.window, DANGER, 0.10))
-                .stroke(egui::Stroke::new(1.0, mix(p.window, DANGER, 0.40)))
-                .corner_radius(egui::CornerRadius::same(RADIUS_MD))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        icon(ui, Icon::Warning, 14.0, color);
-                        ui.label(RichText::new(error).color(color));
-                    });
-                });
-        }
+                ui.add_space(8.0);
+                let text = ui.add(
+                    TextEdit::multiline(&mut state.text)
+                        .font(TextStyle::Monospace)
+                        .margin(Margin::same(10))
+                        .desired_rows(10)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Paste a curl command"),
+                );
+                after_curl_text_edit(state, text.changed());
+                if let Some(error) = &state.error {
+                    ui.add_space(8.0);
+                    let color = readable(ui, DANGER);
+                    Frame::new()
+                        .fill(mix(p.window, DANGER, 0.10))
+                        .stroke(egui::Stroke::new(1.0_f32, mix(p.window, DANGER, 0.40)))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                icon(ui, Icon::Warning, 14.0, color);
+                                ui.label(RichText::new(error).color(color));
+                            });
+                        });
+                }
+            });
         ui.add_space(12.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let import = accent_button(ui, "Import").clicked();

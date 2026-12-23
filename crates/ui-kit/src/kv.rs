@@ -20,8 +20,8 @@ const MIN_VALUE_W: f32 = 120.0;
 /// The description column is only shown when key and value keep at least these widths.
 const DESC_MIN_KEY_W: f32 = 140.0;
 const DESC_MIN_VALUE_W: f32 = 180.0;
-const HEADER_H: f32 = 26.0;
-const ROW_H: f32 = 28.0;
+const HEADER_H: f32 = 30.0;
+const ROW_H: f32 = 32.0;
 const CELL_PAD: i8 = 8;
 
 pub struct KvOptions {
@@ -141,7 +141,7 @@ pub fn kv_table(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let p = pal(ui);
-            let line = Stroke::new(1.0, p.border);
+            let line = Stroke::new(1.0_f32, p.border);
             let width = cols.total();
             let key_x = cols.check;
             let kind_x = key_x + cols.key;
@@ -158,7 +158,7 @@ pub fn kv_table(
                     se: 0,
                 };
                 ui.painter().rect_filled(header, corners, p.raised);
-                let font = TextStyle::Small.resolve(ui.style());
+                let font = crate::semibold_font(ui, 12.5);
                 let head = |x: f32, text: &str| {
                     ui.painter().text(
                         pos2(header.left() + x + f32::from(CELL_PAD), header.center().y),
@@ -279,7 +279,7 @@ pub fn kv_table(
             ui.painter().rect_stroke(
                 outline,
                 CornerRadius::same(6),
-                Stroke::new(1.0, p.border),
+                Stroke::new(1.0_f32, p.border),
                 StrokeKind::Inside,
             );
         });
@@ -324,7 +324,7 @@ fn text_cell(
                 Shape::rect_stroke(
                     frame,
                     CornerRadius::same(3),
-                    Stroke::new(1.0, ACCENT),
+                    Stroke::new(1.0_f32, ACCENT),
                     StrokeKind::Inside,
                 ),
             ]),

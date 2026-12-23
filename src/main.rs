@@ -18,6 +18,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Rustman",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::Desktop::new(cc)))),
     )
 }

@@ -66,10 +66,19 @@ fn demo_response() -> ResponseData {
     let mut theme = cookie("theme", "dark");
     theme.expires = Some(1_924_992_000); // 2031-01-01: never "Expired" in the demo
     theme.host_only = false;
-    ResponseData {
-        set_cookies: vec![session, theme],
-        ..json_response()
-    }
+    let mut response = json_response();
+    response.final_url = format!("https://httpbin.org/get{TYPED_QUERY}");
+    response.body = rustman_core::serde_json::json!({
+        "args":{"page":"2","limit":"25","q":"api"},
+        "headers":{"Accept":"*/*","Host":"httpbin.org","User-Agent":engine::USER_AGENT},
+        "origin":"203.0.113.7",
+        "url":response.final_url,
+    })
+    .to_string()
+    .into_bytes();
+    response.headers[2].1 = response.body.len().to_string();
+    response.set_cookies = vec![session, theme];
+    response
 }
 
 #[test]
@@ -158,9 +167,9 @@ fn demo() {
     // An extraction rule.
     let item = tree::find_request_mut(&mut rec.app().ws.collections, id).expect("request");
     item.request.extract = vec![Extraction {
-        variable: "token".to_owned(),
+        variable: "searchTerm".to_owned(),
         source: ExtractSource::JsonBody,
-        path: "json.name".to_owned(),
+        path: "args.q".to_owned(),
         ..Extraction::default()
     }];
     rec.app()
@@ -176,8 +185,29 @@ fn demo() {
     rec.app().palette.query = "cr".to_owned();
     rec.snap(1.5);
 
-    // The light theme.
     rec.app().palette.open = false;
+
+    // A JSON request, response search and checks.
+    let json_id = open_with(
+        rec.app(),
+        "Create JSON",
+        Some(Ok(json_response())),
+        RequestTab::Body,
+    );
+    rec.snap(1.6);
+    rec.app()
+        .tabs
+        .get_mut(&json_id)
+        .unwrap()
+        .response
+        .find(Some("rustman".into()));
+    rec.snap(1.7);
+    let rt = rec.app().tabs.get_mut(&json_id).unwrap();
+    rt.editor.tab = RequestTab::Checks;
+    rt.response.select_checks();
+    rec.snap(2.2);
+
+    // The light theme.
     rec.app().ws.settings.dark_mode = false;
     rec.snap(1.5);
 

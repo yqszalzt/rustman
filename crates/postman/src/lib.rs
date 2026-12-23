@@ -326,6 +326,10 @@ fn import_request(request: &Value) -> Option<RequestData> {
                 auth: request.get("auth").map(map_auth).unwrap_or_default(),
                 body: request.get("body").map(import_body).unwrap_or_default(),
                 extract: Vec::new(),
+                checks: request
+                    .get("x-rustman-checks")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
             })
         }
         _ => None,
@@ -665,6 +669,9 @@ fn export_request(req: &RequestData) -> Value {
         json!({"raw": req.url, "query": export_kvs(&req.params)}),
     );
     set_auth(&mut map, &req.auth);
+    if !req.checks.is_empty() {
+        map.insert("x-rustman-checks".into(), json!(req.checks));
+    }
     if let Some(body) = export_body(&req.body) {
         map.insert("body".into(), body);
     }

@@ -10,3 +10,4 @@ egui.workspace = true
 rustman-core.workspace = true
 rustman-ui-kit.workspace = true
 rustman-cookies.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "perf-literal"] }

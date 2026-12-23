@@ -72,34 +72,27 @@ pub fn auth_editor(
         }
         AuthKind::Bearer => {
             changed |= row(ui, "Token", |ui, width| {
-                text(ui, &mut auth.bearer_token, "Token", width)
+                secret(
+                    ui,
+                    id.with("bearer"),
+                    &mut auth.bearer_token,
+                    "Token",
+                    width,
+                )
             });
         }
         AuthKind::Basic => {
             changed |= row(ui, "Username", |ui, width| {
                 text(ui, &mut auth.basic_username, "Username", width)
             });
-            let show_id = id.with("show_password");
-            let mut show = ui.data(|d| d.get_temp::<bool>(show_id).unwrap_or(false));
             changed |= row(ui, "Password", |ui, width| {
-                let edited = ui
-                    .add(
-                        input(&mut auth.basic_password)
-                            .hint_text("Password")
-                            .password(!show)
-                            .desired_width(width - EYE_W - ui.spacing().item_spacing.x),
-                    )
-                    .changed();
-                let (icon, tip) = if show {
-                    (Icon::EyeOff, "Hide password")
-                } else {
-                    (Icon::Eye, "Show password")
-                };
-                if eye_button(ui, icon, tip).clicked() {
-                    show = !show;
-                    ui.data_mut(|d| d.insert_temp(show_id, show));
-                }
-                edited
+                secret(
+                    ui,
+                    id.with("basic"),
+                    &mut auth.basic_password,
+                    "Password",
+                    width,
+                )
             });
         }
         AuthKind::ApiKey => {
@@ -107,7 +100,13 @@ pub fn auth_editor(
                 text(ui, &mut auth.api_key_name, "Key", width)
             });
             changed |= row(ui, "Value", |ui, width| {
-                text(ui, &mut auth.api_key_value, "Value", width)
+                secret(
+                    ui,
+                    id.with("api_key"),
+                    &mut auth.api_key_value,
+                    "Value",
+                    width,
+                )
             });
             row(ui, "Add to", |ui, width| {
                 let before = auth.api_key_location;
@@ -138,6 +137,27 @@ pub fn auth_editor(
         );
     }
     changed
+}
+
+fn secret(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32) -> bool {
+    let show = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let edited = ui
+        .add(
+            input(value)
+                .hint_text(hint)
+                .password(!show)
+                .desired_width(width - EYE_W - ui.spacing().item_spacing.x),
+        )
+        .changed();
+    let (icon, tip) = if show {
+        (Icon::EyeOff, "Hide value")
+    } else {
+        (Icon::Eye, "Show value")
+    };
+    if eye_button(ui, icon, tip).clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !show));
+    }
+    edited
 }
 
 fn eye_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> Response {

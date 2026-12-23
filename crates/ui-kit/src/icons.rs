@@ -12,6 +12,9 @@ use crate::theme::pal;
 /// Every icon of the app. Geometry is defined on a 24x24 grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
+    ChevronUp,
+    Lock,
+    Sidebar,
     ChevronRight,
     ChevronDown,
     Folder,
@@ -49,7 +52,10 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 34] = [
+    pub const ALL: [Icon; 37] = [
+        Icon::ChevronUp,
+        Icon::Lock,
+        Icon::Sidebar,
         Icon::ChevronRight,
         Icon::ChevronDown,
         Icon::Folder,
@@ -178,6 +184,18 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         stroke: Stroke::new((side / 12.0).clamp(1.3, 2.6), color),
     };
     match icon {
+        Icon::ChevronUp => pen.line(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),
+        Icon::Lock => {
+            pen.rounded_rect(4.5, 10.0, 15.0, 11.0, 2.2);
+            pen.line(&arc(12.0, 8.0, 4.5, 5.0, 180.0, 360.0, 16));
+            pen.line(&[(7.5, 8.0), (7.5, 10.0)]);
+            pen.line(&[(16.5, 8.0), (16.5, 10.0)]);
+            pen.line(&[(12.0, 14.0), (12.0, 17.0)]);
+        }
+        Icon::Sidebar => {
+            pen.rounded_rect(2.5, 4.0, 19.0, 16.0, 2.4);
+            pen.line(&[(9.0, 4.0), (9.0, 20.0)]);
+        }
         Icon::ChevronRight => pen.line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]),
         Icon::ChevronDown => pen.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
         Icon::Folder => pen.closed(&[

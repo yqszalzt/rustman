@@ -2,6 +2,7 @@
 
 use rustman_core::model::{ExtractSource, Extraction, KeyValue, ResponseData};
 use rustman_core::serde_json::Value;
+use std::cell::OnceCell;
 
 enum Segment {
     Key(String),
@@ -12,8 +13,43 @@ enum Segment {
 pub fn json_select(json: &str, path: &str) -> Result<String, String> {
     let doc: Value = rustman_core::serde_json::from_str(json)
         .map_err(|_| "Response body is not JSON".to_string())?;
+    path_value(&doc, path).map(value_text)
+}
+
+pub(crate) fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Parse the JSON body lazily, at most once across Checks and Extract, on the request worker.
+pub(crate) struct Inspector<'a> {
+    pub(crate) response: &'a ResponseData,
+    json: OnceCell<Option<Value>>,
+}
+
+impl<'a> Inspector<'a> {
+    pub(crate) fn new(response: &'a ResponseData) -> Self {
+        Self {
+            response,
+            json: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn select(&self, path: &str) -> Result<&Value, String> {
+        let doc = self
+            .json
+            .get_or_init(|| rustman_core::serde_json::from_slice(&self.response.body).ok())
+            .as_ref()
+            .ok_or("Response body is not JSON")?;
+        path_value(doc, path)
+    }
+}
+
+fn path_value<'a>(doc: &'a Value, path: &str) -> Result<&'a Value, String> {
     let segments = parse_path(path).ok_or_else(|| format!("Invalid JSON path: {path}"))?;
-    let mut current = &doc;
+    let mut current = doc;
     for segment in &segments {
         let next = match (segment, current) {
             (Segment::Key(key), Value::Object(map)) => map.get(key),
@@ -22,10 +58,7 @@ pub fn json_select(json: &str, path: &str) -> Result<String, String> {
         };
         current = next.ok_or_else(|| format!("Path not found: {path}"))?;
     }
-    Ok(match current {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    })
+    Ok(current)
 }
 
 fn parse_path(path: &str) -> Option<Vec<Segment>> {
@@ -94,21 +127,23 @@ fn parse_path(path: &str) -> Option<Vec<Segment>> {
     }
 }
 
+pub type Outcomes = Vec<Result<(String, String), String>>;
+
 /// One result per enabled rule with a non-blank variable, in rule order:
 /// `Ok((variable, value))` or `Err(message)`.
-pub fn run_extractions(
-    rules: &[Extraction],
-    resp: &ResponseData,
-) -> Vec<Result<(String, String), String>> {
+pub fn run_extractions(rules: &[Extraction], resp: &ResponseData) -> Outcomes {
+    inspect(rules, &Inspector::new(resp))
+}
+
+pub(crate) fn inspect(rules: &[Extraction], inspector: &Inspector<'_>) -> Outcomes {
+    let resp = inspector.response;
     rules
         .iter()
         .filter(|r| r.enabled && !r.variable.trim().is_empty())
         .map(|rule| {
             let variable = rule.variable.trim().to_string();
             let value = match rule.source {
-                ExtractSource::JsonBody => {
-                    json_select(&String::from_utf8_lossy(&resp.body), &rule.path)?
-                }
+                ExtractSource::JsonBody => value_text(inspector.select(&rule.path)?),
                 ExtractSource::Header => {
                     let name = rule.path.trim();
                     resp.header(name)
@@ -187,6 +222,7 @@ mod tests {
                 },
             ],
             redirects: 0,
+            checks: Vec::new(),
         }
     }
 

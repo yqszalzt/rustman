@@ -36,6 +36,25 @@ pub fn method_short(m: Method) -> &'static str {
     }
 }
 
+/// Consistent verb markers for the tree, tab strip and recent requests.
+pub const METHOD_TAG_WIDTH: f32 = 44.0;
+pub fn paint_method_tag(ui: &Ui, painter: &egui::Painter, origin: egui::Pos2, method: Method) {
+    let tint = readable(ui, method_color(method));
+    let rect = Rect::from_min_size(origin - vec2(0., 10.), vec2(METHOD_TAG_WIDTH, 20.));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(5),
+        tint.gamma_multiply(if ui.visuals().dark_mode { 0.13 } else { 0.09 }),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        method_short(method),
+        FontId::monospace(11.5),
+        tint,
+    );
+}
+
 /// Bold monospace method label in its colour.
 pub fn method_badge(ui: &mut Ui, m: Method, short: bool) -> Response {
     let text = if short { method_short(m) } else { m.as_str() };
@@ -82,16 +101,48 @@ fn tab_galley(ui: &Ui, label: &str, selected: bool, font: &FontId) -> Arc<Galley
     let (head, badge) = split_badge(label);
     let head_color = if selected { p.strong } else { p.muted };
     let badge_color = if badge.contains('•') {
-        ACCENT
+        p.accent_text
+    } else if badge.contains('/') {
+        let counts = badge.trim().trim_matches(['(', ')']);
+        let all_passed = counts
+            .split_once('/')
+            .is_some_and(|(passed, total)| passed == total);
+        readable(ui, if all_passed { SUCCESS } else { DANGER })
+    } else if selected {
+        p.accent_text
     } else {
-        readable(ui, SUCCESS)
+        p.muted
     };
     let mut job = LayoutJob::default();
     job.append(head, 0.0, TextFormat::simple(font.clone(), head_color));
     if !badge.is_empty() {
-        job.append(badge, 0.0, TextFormat::simple(font.clone(), badge_color));
+        let value = badge.trim().trim_matches(['(', ')']);
+        job.append(
+            &format!(" {value}"),
+            1.0,
+            TextFormat::simple(semibold_font(ui, 12.0), badge_color),
+        );
     }
     ui.fonts_mut(|f| f.layout_job(job))
+}
+
+const TAB_GAP_MIN: f32 = 8.0;
+
+/// Space required to keep every tab reachable without scrolling. Measure
+/// counters with the badge font and account for the selected label's weight.
+pub fn tab_bar_min_width<T>(ui: &Ui, tabs: &[(T, String)]) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    let labels: f32 = tabs
+        .iter()
+        .map(|(_, label)| {
+            let regular = tab_galley(ui, label, false, &font);
+            regular
+                .size()
+                .x
+                .max(tab_galley(ui, label, true, &font).size().x)
+        })
+        .sum();
+    labels + TAB_GAP_MIN * tabs.len().saturating_sub(1) as f32
 }
 
 /// Underlined tab strip. A trailing " (n)" or " •" of a label is drawn as a coloured badge.
@@ -120,53 +171,65 @@ pub fn tab_bar<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, tabs: &[(T, St
     let text_width: f32 = slots.iter().sum();
     let gaps = tabs.len().saturating_sub(1) as f32;
     let gap = if gaps > 0.0 {
-        ((ui.available_width() - text_width) / gaps).clamp(8.0, 22.0)
+        ((ui.available_width() - text_width) / gaps).clamp(TAB_GAP_MIN, 22.0)
     } else {
         0.0
     };
 
     let mut changed = false;
     let mut selected_rect = None;
-    let row = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (((value, label), galley), slot) in tabs.iter().zip(galleys).zip(slots) {
-            let selected = *current == *value;
-            let size = vec2(slot, HEIGHT);
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            resp.widget_info(|| {
-                WidgetInfo::selected(
-                    WidgetType::Button,
-                    ui.is_enabled(),
-                    selected,
-                    label.as_str(),
-                )
-            });
-            if ui.is_rect_visible(rect) {
-                let pos = pos2(
-                    rect.center().x - galley.size().x / 2.0,
-                    rect.center().y - galley.size().y / 2.0,
-                );
-                if resp.hovered() && !selected {
-                    ui.painter()
-                        .galley_with_override_text_color(pos, galley, p.text);
-                } else {
-                    ui.painter().galley(pos, galley, p.text);
+    let row = egui::ScrollArea::horizontal()
+        .id_salt(("tab_scroll", ui.next_auto_id()))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (((value, label), galley), slot) in tabs.iter().zip(galleys).zip(slots) {
+                    let selected = *current == *value;
+                    let size = vec2(slot, HEIGHT);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    resp.widget_info(|| {
+                        WidgetInfo::selected(
+                            WidgetType::Button,
+                            ui.is_enabled(),
+                            selected,
+                            label.as_str(),
+                        )
+                    });
+                    if ui.is_rect_visible(rect) {
+                        let pos = pos2(
+                            rect.center().x - galley.size().x / 2.0,
+                            rect.center().y - galley.size().y / 2.0,
+                        );
+                        if resp.hovered() && !selected {
+                            ui.painter()
+                                .galley_with_override_text_color(pos, galley, p.text);
+                        } else {
+                            ui.painter().galley(pos, galley, p.text);
+                        }
+                    }
+                    if resp.clicked() && !selected {
+                        *current = *value;
+                        changed = true;
+                    }
+                    if *current == *value {
+                        selected_rect = Some(rect);
+                    }
                 }
-            }
-            if resp.clicked() && !selected {
-                *current = *value;
-                changed = true;
-            }
-            if *current == *value {
-                selected_rect = Some(rect);
-            }
-        }
-    });
+            })
+        })
+        .inner;
     let y = row.response.rect.bottom();
-    ui.painter().hline(full, y, Stroke::new(1.0, p.border));
+    ui.painter().hline(full, y, Stroke::new(1.0_f32, p.border));
     if let Some(rect) = selected_rect {
         ui.painter()
-            .hline(rect.x_range(), y - 0.5, Stroke::new(2.0, ACCENT));
+            .with_clip_rect(Rect::from_x_y_ranges(full, y - 3.0..=y + 1.0))
+            .rect_filled(
+                Rect::from_min_max(pos2(rect.left(), y - 2.0), pos2(rect.right(), y + 0.5)),
+                1.5,
+                ACCENT,
+            );
     }
     ui.add_space(6.0);
     changed
@@ -178,7 +241,25 @@ pub fn segmented<T: PartialEq + Copy>(
     current: &mut T,
     options: &[(T, Option<Icon>, &str)],
 ) -> bool {
-    const HEIGHT: f32 = HEIGHT_SM;
+    segmented_track(ui, current, options, false)
+}
+
+/// Distribute the space left after each label across all the segments.
+pub fn segmented_full<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, Option<Icon>, &str)],
+) -> bool {
+    segmented_track(ui, current, options, true)
+}
+
+fn segmented_track<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, Option<Icon>, &str)],
+    full_width: bool,
+) -> bool {
+    let height = if full_width { 34.0 } else { HEIGHT_SM };
     const INSET: f32 = 2.0;
     const PAD: f32 = 12.0;
     const ICON: f32 = 14.0;
@@ -201,22 +282,28 @@ pub fn segmented<T: PartialEq + Copy>(
         })
         .collect();
     let total: f32 = cells.iter().map(|(_, w)| *w).sum::<f32>() + 2.0 * INSET;
-    let (track, track_resp) = ui.allocate_exact_size(vec2(total, HEIGHT), Sense::hover());
+    let extra = if full_width {
+        (ui.available_width() - total).max(0.0)
+    } else {
+        0.0
+    };
+    let (track, track_resp) = ui.allocate_exact_size(vec2(total + extra, height), Sense::hover());
     let track_fill = if dark { p.input } else { p.hover };
     ui.painter().rect(
         track,
         CornerRadius::same(RADIUS_MD),
         track_fill,
-        Stroke::new(1.0, p.border),
+        Stroke::new(1.0_f32, p.border),
         StrokeKind::Inside,
     );
 
     let mut changed = false;
     let mut x = track.left() + INSET;
     for (index, ((value, icon, label), (galley, width))) in options.iter().zip(cells).enumerate() {
+        let width = width + extra / options.len() as f32;
         let rect = Rect::from_min_size(
             pos2(x, track.top() + INSET),
-            vec2(width, HEIGHT - 2.0 * INSET),
+            vec2(width, height - 2.0 * INSET),
         );
         x += width;
         let resp = ui.interact(rect, track_resp.id.with(index), Sense::click());
@@ -239,7 +326,7 @@ pub fn segmented<T: PartialEq + Copy>(
                 rect,
                 CornerRadius::same(5),
                 fill,
-                Stroke::new(1.0, p.border_strong),
+                Stroke::new(1.0_f32, p.border_strong),
                 StrokeKind::Inside,
             );
         }
@@ -266,10 +353,9 @@ pub fn segmented<T: PartialEq + Copy>(
 }
 
 fn filled_button(ui: &mut Ui, text: &str, fill: Color32, min_size: Vec2) -> Response {
-    let font = semibold_font(ui, 13.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let font = semibold_font(ui, 14.0);
+    let ink = Color32::from_rgb(38, 21, 17);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, ink);
     let size = vec2(
         (galley.size().x + 28.0).max(min_size.x),
         (galley.size().y + 10.0).max(min_size.y),
@@ -289,14 +375,60 @@ fn filled_button(ui: &mut Ui, text: &str, fill: Color32, min_size: Vec2) -> Resp
             ui.painter().rect_stroke(
                 rect.expand(2.0),
                 CornerRadius::same(RADIUS_MD + 2),
-                Stroke::new(1.5, mix(fill, Color32::WHITE, 0.45)),
+                Stroke::new(1.5_f32, mix(fill, Color32::WHITE, 0.45)),
                 StrokeKind::Inside,
             );
         }
         let pos = rect.center() - galley.size() / 2.0;
-        ui.painter().galley(pos, galley, Color32::WHITE);
+        ui.painter().galley(pos, galley, ink);
     }
     resp
+}
+
+/// The primary action of the URL bar.
+pub fn send_button(ui: &mut Ui, size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Send"));
+    let hover = hover_amount(ui, &resp);
+    let fill = if resp.is_pointer_button_down_on() {
+        mix(ACCENT, Color32::BLACK, 0.12)
+    } else {
+        mix(ACCENT, Color32::WHITE, hover * 0.18)
+    };
+    let ink = Color32::from_rgb(40, 23, 18);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 9, fill);
+    painter.hline(
+        rect.x_range().shrink(8.0),
+        rect.top() + 0.75,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(74)),
+    );
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            10,
+            Stroke::new(1.5_f32, pal(ui).accent_text),
+            StrokeKind::Outside,
+        );
+    }
+    let text = painter.layout_no_wrap("Send".into(), semibold_font(ui, 14.5), ink);
+    let mid = rect.center();
+    let x = mid.x - (text.size().x + 23.0) * 0.5;
+    painter.galley(pos2(x, mid.y - text.size().y * 0.5), text.clone(), ink);
+    paint_icon(
+        painter,
+        Rect::from_center_size(
+            pos2(x + text.size().x + 15.0 + hover, mid.y),
+            Vec2::splat(16.0),
+        ),
+        Icon::Send,
+        ink,
+    );
+    resp.on_hover_text(if ui.ctx().os() == egui::os::OperatingSystem::Mac {
+        "Send request  ⌘Enter"
+    } else {
+        "Send request  Ctrl+Enter"
+    })
 }
 
 /// Filled orange button, at least 84x32.
@@ -407,9 +539,9 @@ fn finish_checkbox(ui: &Ui, rect: Rect, mut resp: Response, value: &mut bool) ->
             ui.painter().rect_filled(square, radius, fill);
             paint_icon(
                 ui.painter(),
-                square.shrink(2.5),
+                square.shrink(2.0),
                 Icon::Check,
-                Color32::WHITE,
+                Color32::from_rgb(38, 21, 17),
             );
         } else {
             let stroke = if resp.hovered() || resp.has_focus() {
@@ -421,7 +553,7 @@ fn finish_checkbox(ui: &Ui, rect: Rect, mut resp: Response, value: &mut bool) ->
                 square,
                 radius,
                 p.input,
-                Stroke::new(1.0, stroke),
+                Stroke::new(1.0_f32, stroke),
                 StrokeKind::Inside,
             );
         }
@@ -454,7 +586,7 @@ pub fn radio(ui: &mut Ui, selected: bool, text: &str) -> Response {
             p.border_strong
         };
         ui.painter()
-            .circle(center, 7.0, p.input, Stroke::new(1.5, ring));
+            .circle(center, 7.0, p.input, Stroke::new(1.5_f32, ring));
         if selected {
             ui.painter().circle_filled(center, 3.5, ACCENT);
         }
@@ -478,12 +610,12 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let size = galley.size() + vec2(18.0, 6.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same((rect.height() / 2.0).round().clamp(0.0, 255.0) as u8);
+        let radius = CornerRadius::same(6);
         ui.painter().rect(
             rect,
             radius,
-            mix(p.bg, color, 0.16),
-            Stroke::new(1.0, mix(p.bg, color, 0.40)),
+            mix(p.bg, color, 0.12),
+            Stroke::new(1.0_f32, mix(p.bg, color, 0.26)),
             StrokeKind::Inside,
         );
         let pos = rect.center() - galley.size() / 2.0;
@@ -520,7 +652,7 @@ pub fn keycap(ui: &mut Ui, text: &str) -> Response {
             rect,
             CornerRadius::same(RADIUS_SM),
             p.raised,
-            Stroke::new(1.0, p.border_strong),
+            Stroke::new(1.0_f32, p.border_strong),
             StrokeKind::Inside,
         );
         let pos = rect.center() - galley.size() / 2.0;
@@ -533,20 +665,33 @@ pub fn keycap(ui: &mut Ui, text: &str) -> Response {
 pub fn divider(ui: &mut Ui) {
     let p = pal(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0_f32, p.border),
+    );
 }
 
 /// Centred icon, title and subtitle for empty screens.
 pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
     let p = pal(ui);
     ui.vertical_centered(|ui| {
-        let top = (ui.available_height() * 0.22).clamp(8.0, 120.0);
+        if ui.available_height() < 145. {
+            ui.add_space(((ui.available_height() - 54.) * 0.5).clamp(0., 36.));
+            ui.label(title_text(ui, title, 15.));
+            ui.label(RichText::new(subtitle).color(p.muted).small());
+            return;
+        }
+        let top = ((ui.available_height() - 136.) * 0.43).clamp(3.0, 175.0);
         ui.add_space(top);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
         if ui.is_rect_visible(rect) {
-            ui.painter()
-                .circle(rect.center(), 30.0, p.raised, Stroke::new(1.0, p.border));
+            ui.painter().circle(
+                rect.center(),
+                30.0,
+                p.raised,
+                Stroke::new(1.0_f32, p.border),
+            );
             let glyph = Rect::from_center_size(rect.center(), Vec2::splat(26.0));
             paint_icon(ui.painter(), glyph, icon, p.muted);
         }
@@ -562,7 +707,7 @@ pub fn card(ui: &Ui) -> Frame {
     let p = pal(ui);
     Frame::new()
         .fill(p.raised)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(RADIUS_MD + 1))
         .inner_margin(Margin::symmetric(12, 10))
 }
@@ -637,6 +782,21 @@ mod tests {
         assert_eq!(split_badge("Body •"), ("Body", " •"));
         assert_eq!(split_badge("Authorization"), ("Authorization", ""));
         assert_eq!(split_badge("Odd)"), ("Odd)", ""));
+    }
+
+    #[test]
+    fn tab_width_accounts_for_badges_and_inter_tab_gaps() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let first = (0, "Headers".to_string());
+            let second = (1, "Checks (12/15)".to_string());
+            let headers = tab_bar_min_width(ui, std::slice::from_ref(&first));
+            let checks = tab_bar_min_width(ui, std::slice::from_ref(&second));
+            assert!(checks > tab_bar_min_width(ui, &[(1, "Checks".into())]));
+            let width = tab_bar_min_width(ui, &[first, second]);
+            assert!((width - headers - checks - TAB_GAP_MIN).abs() < 0.01);
+            assert_eq!(tab_bar_min_width::<u8>(ui, &[]), 0.);
+        });
     }
 
     #[test]

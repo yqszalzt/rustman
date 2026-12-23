@@ -1,10 +1,15 @@
 //! Monospace code editor and viewer with JSON highlighting.
 
 use std::hash::Hash;
+use std::ops::Range;
 use std::sync::Arc;
 
+use crate::{mix, pal, ACCENT, WARNING};
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontId, Frame, Galley, Margin, TextBuffer, TextEdit, TextStyle, Ui};
+use egui::{
+    pos2, vec2, Align, Align2, Color32, FontId, Frame, Galley, Margin, Rect, Shape, Stroke,
+    TextBuffer, TextEdit, TextStyle, Ui,
+};
 
 /// Texts longer than this are shown without highlighting.
 pub const HIGHLIGHT_LIMIT: usize = 200_000;
@@ -21,11 +26,11 @@ struct Palette {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            key: Color32::from_rgb(0x7A, 0xB8, 0xFF),
-            string: Color32::from_rgb(0xA8, 0xD8, 0x8A),
+            key: Color32::from_rgb(0x8B, 0xCA, 0xFF),
+            string: Color32::from_rgb(0x87, 0xDE, 0xBB),
             number: Color32::from_rgb(0xF2, 0xB6, 0x6B),
             keyword: Color32::from_rgb(0xD7, 0x9B, 0xF2),
-            punct: Color32::from_rgb(0x7C, 0x84, 0x93),
+            punct: Color32::from_rgb(0x98, 0xAE, 0xCB),
             plain: Color32::from_rgb(0xCB, 0xCF, 0xD6),
         }
     } else {
@@ -168,35 +173,178 @@ pub fn code_editor(
     min_rows: usize,
 ) -> bool {
     let mut layouter = json_layouter;
+    let margin = code_margin(text);
     let mut edit = TextEdit::multiline(text)
         .id_salt(id_salt)
         .font(TextStyle::Monospace)
         .code_editor()
-        .margin(Margin::symmetric(10, 8))
+        .margin(margin)
         .desired_rows(min_rows)
         .desired_width(f32::INFINITY)
         .lock_focus(true);
     if json {
         edit = edit.layouter(&mut layouter);
     }
-    ui.add(edit).changed()
+    let output = edit.show(ui);
+    line_numbers(ui, &output, margin);
+    output.response.changed()
+}
+
+fn code_margin(text: &str) -> Margin {
+    let count = text.as_bytes().iter().filter(|b| **b == b'\n').count() + 1;
+    Margin {
+        left: 32 + 8 * (count.ilog10().min(7) as i8 + 1),
+        right: 10,
+        top: 9,
+        bottom: 9,
+    }
+}
+
+/// Match locations use Unicode scalar indices, the same coordinate system as egui's galley.
+#[derive(Default)]
+pub struct CodeMatches<'a> {
+    pub ranges: &'a [Range<usize>],
+    pub current: usize,
+    pub reveal: bool,
+}
+
+fn line_numbers(ui: &Ui, out: &egui::text_edit::TextEditOutput, margin: Margin) {
+    let p = pal(ui);
+    let at = out.galley_pos;
+    let x = at.x - 12.0;
+    let painter = ui.painter();
+    painter.vline(
+        x,
+        out.response.rect.y_range().shrink(6.0),
+        Stroke::new(1.0_f32, p.border),
+    );
+    let clip = ui.clip_rect();
+    if x < clip.left() || x - f32::from(margin.left) > clip.right() {
+        return;
+    }
+    let mut line = 1;
+    let mut starts = true;
+    for row in &out.galley.rows {
+        let y = at.y + row.rect().center().y;
+        if y > clip.bottom() + 12.0 {
+            break;
+        }
+        if starts && y >= clip.top() - 12.0 {
+            painter.text(
+                pos2(x - 9.0, y),
+                Align2::RIGHT_CENTER,
+                line,
+                FontId::monospace(11.5),
+                mix(p.muted, p.input, 0.18),
+            );
+        }
+        starts = row.ends_with_newline;
+        if starts {
+            line += 1;
+        }
+    }
+}
+
+fn paint_matches(
+    ui: &Ui,
+    out: &egui::text_edit::TextEditOutput,
+    matches: CodeMatches<'_>,
+    layer: egui::layers::ShapeIdx,
+) {
+    if matches.ranges.is_empty() {
+        return;
+    }
+    let p = pal(ui);
+    let clip = ui.clip_rect().intersect(out.text_clip_rect);
+    let at = out.galley_pos;
+    let mut rects = Vec::new();
+    let mut offset = 0;
+    for row in &out.galley.rows {
+        let pos = at + row.pos.to_vec2();
+        if pos.y > clip.bottom() {
+            break;
+        }
+        if pos.y + row.height() >= clip.top() {
+            let from = offset
+                + row
+                    .glyphs
+                    .partition_point(|g| pos.x + g.pos.x + g.advance_width < clip.left());
+            let to = offset
+                + row
+                    .glyphs
+                    .partition_point(|g| pos.x + g.pos.x <= clip.right());
+            let begin = matches.ranges.partition_point(|r| r.end <= from);
+            for (i, range) in matches
+                .ranges
+                .iter()
+                .enumerate()
+                .skip(begin)
+                .take_while(|(_, r)| r.start < to)
+            {
+                let left = row.x_offset(range.start.saturating_sub(offset));
+                let right = row.x_offset((range.end - offset).min(row.glyphs.len()));
+                let rect = Rect::from_min_size(
+                    pos + vec2(left, 0.0),
+                    vec2((right - left).max(1.0), row.height()),
+                )
+                .intersect(clip);
+                if rect.is_positive() {
+                    let color = if matches.current == i {
+                        mix(p.input, ACCENT, 0.47)
+                    } else {
+                        mix(p.input, WARNING, 0.24)
+                    };
+                    rects.push(Shape::rect_filled(rect, 2.0, color));
+                    if matches.current == i {
+                        rects.push(Shape::line_segment(
+                            [rect.left_bottom(), rect.right_bottom()],
+                            Stroke::new(1.5_f32, p.accent_text),
+                        ));
+                    }
+                }
+            }
+        }
+        offset += row.char_count_including_newline();
+    }
+    ui.painter().set(layer, Shape::Vec(rects));
+    if matches.reveal {
+        if let Some(range) = matches.ranges.get(matches.current) {
+            let cursor = egui::text::CCursor::new(range.start);
+            let rect = out.galley.pos_from_cursor(cursor).translate(at.to_vec2());
+            ui.scroll_to_rect(rect.expand(10.0), Some(Align::Center));
+        }
+    }
 }
 
 /// Read-only, selectable monospace text without a frame, highlighted when `json` and not too long.
 pub fn code_view(ui: &mut Ui, id_salt: impl Hash, text: &str, json: bool) {
+    code_view_matches(ui, id_salt, text, json, CodeMatches::default());
+}
+
+pub fn code_view_matches(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    text: &str,
+    json: bool,
+    matches: CodeMatches<'_>,
+) {
+    let layer = ui.painter().add(Shape::Noop);
+    let margin = code_margin(text);
     let mut view: &str = text;
     let mut layouter = json_layouter;
     let mut edit = TextEdit::multiline(&mut view)
         .id_salt(id_salt)
         .font(TextStyle::Monospace)
         .code_editor()
-        .frame(Frame::NONE)
+        .frame(Frame::NONE.inner_margin(margin))
         .desired_rows(1)
         .desired_width(f32::INFINITY);
     if json && text.len() <= HIGHLIGHT_LIMIT {
         edit = edit.layouter(&mut layouter);
     }
-    ui.add(edit);
+    let output = edit.show(ui);
+    line_numbers(ui, &output, margin);
+    paint_matches(ui, &output, matches, layer);
 }
 
 #[cfg(test)]

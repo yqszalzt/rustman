@@ -97,15 +97,10 @@ fn tab_button(
         TextStyle::Body.resolve(ui.style()),
         name_color,
     );
-    let lead_galley = match lead {
-        TabLead::Method(m) => Some(ui.painter().layout_no_wrap(
-            kit::method_short(m).to_owned(),
-            FontId::monospace(10.5),
-            kit::readable(ui, kit::method_color(m)),
-        )),
-        TabLead::Folder { .. } => None,
+    let lead_width = match lead {
+        TabLead::Method(_) => kit::METHOD_TAG_WIDTH,
+        TabLead::Folder { .. } => FOLDER_ICON,
     };
-    let lead_width = lead_galley.as_ref().map_or(FOLDER_ICON, |g| g.size().x);
     let width = PAD + lead_width + GAP + name_galley.size().x + GAP + CLOSE + 8.0;
     let (rect, tab) =
         ui.allocate_exact_size(vec2(width, TAB_STRIP_HEIGHT), Sense::click_and_drag());
@@ -124,7 +119,7 @@ fn tab_button(
             painter.hline(
                 rect.x_range(),
                 rect.top() + 1.0,
-                Stroke::new(2.0, kit::ACCENT),
+                Stroke::new(2.0_f32, kit::ACCENT),
             );
         } else if dragged {
             painter.rect_filled(rect, CornerRadius::ZERO, p.hover);
@@ -138,7 +133,7 @@ fn tab_button(
         painter.vline(
             rect.right() - 0.5,
             rect.y_range().shrink(10.0),
-            Stroke::new(1.0, p.border),
+            Stroke::new(1.0_f32, p.border),
         );
         let name_color = if active {
             name_color
@@ -147,11 +142,9 @@ fn tab_button(
         };
         let mid = rect.center().y;
         let mut cursor = rect.left() + PAD;
-        match (lead, lead_galley) {
-            (_, Some(galley)) => {
-                painter.galley(pos2(cursor, mid - galley.size().y / 2.0), galley, p.text);
-            }
-            (TabLead::Folder { collection }, None) => {
+        match lead {
+            TabLead::Method(m) => kit::paint_method_tag(ui, painter, pos2(cursor, mid), m),
+            TabLead::Folder { collection } => {
                 let glyph = if collection {
                     Icon::Collection
                 } else {
@@ -163,7 +156,6 @@ fn tab_button(
                 );
                 kit::paint_icon(painter, glyph_rect, glyph, name_color);
             }
-            (TabLead::Method(_), None) => {}
         }
         cursor += lead_width + GAP;
         painter.galley_with_override_text_color(
@@ -171,7 +163,7 @@ fn tab_button(
             name_galley,
             name_color,
         );
-        if loading {
+        if loading && !close.hovered() {
             Spinner::new()
                 .size(12.0)
                 .color(kit::ACCENT)
@@ -182,7 +174,11 @@ fn tab_button(
     }
     TabResponse {
         tab: tab.on_hover_text(name),
-        close: close.on_hover_text("Close tab"),
+        close: close.on_hover_text(if loading {
+            "Cancel request and close tab"
+        } else {
+            "Close tab"
+        }),
     }
 }
 
@@ -242,7 +238,7 @@ impl App {
                 ui.painter().hline(
                     strip.x_range(),
                     strip.bottom() - 0.5,
-                    Stroke::new(1.0, p.border),
+                    Stroke::new(1.0_f32, p.border),
                 );
                 let controls = 2.0 * kit::HEIGHT_SM + 14.0;
                 let tabs_rect =
@@ -385,7 +381,7 @@ impl App {
                         ui.painter().vline(
                             x.clamp(tabs_rect.left() + 1.0, tabs_rect.right() - 1.0),
                             strip.y_range().shrink(6.0),
-                            Stroke::new(2.0, kit::ACCENT),
+                            Stroke::new(2.0_f32, kit::ACCENT),
                         );
                     }
                     if released {

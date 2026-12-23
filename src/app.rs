@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -15,7 +16,7 @@ use rustman_core::{
     ResponseData, Workspace,
 };
 use rustman_curl::ParsedCurl;
-use rustman_editor::EditorOutput;
+use rustman_editor::{EditorOutput, Recheck};
 use rustman_engine as engine;
 use rustman_response::{ResponseOutput, ResponseView};
 use rustman_sidebar::SidebarAction;
@@ -23,6 +24,8 @@ use rustman_store::{storage, tree};
 use rustman_ui_kit as kit;
 use rustman_ui_kit::Icon;
 
+mod startup;
+pub use startup::Desktop;
 mod palette;
 mod statusbar;
 mod tabs;
@@ -31,22 +34,68 @@ mod welcome;
 #[cfg(test)]
 mod demo;
 #[cfg(test)]
+mod request_tests;
+#[cfg(test)]
 mod screenshots;
 
 type SendResult = Result<ResponseData, String>;
-type SendMessage = (NodeId, u64, SendResult);
+struct SendMessage {
+    id: NodeId,
+    generation: u64,
+    result: SendResult,
+    extracted: engine::extract::Outcomes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VariableTarget {
+    Environment(NodeId),
+    Collection(NodeId),
+}
+
+impl VariableTarget {
+    fn at_send(ws: &Workspace, id: NodeId) -> Option<Self> {
+        if let Some(env) = ws.active_env() {
+            return Some(Self::Environment(env.id));
+        }
+        tree::collection_of(&ws.collections, id).map(|c| Self::Collection(c.id))
+    }
+}
+
+/// All state needed to finish this specific request, even if the user edits or moves it.
+struct InFlight {
+    task: engine::RequestTask,
+    entry: Option<NodeId>,
+    target: Option<VariableTarget>,
+    store_cookies: bool,
+    started: Instant,
+}
+
+impl InFlight {
+    fn new(ws: &Workspace, id: NodeId, entry: Option<NodeId>) -> Self {
+        Self {
+            task: engine::RequestTask::new(&ws.settings),
+            entry,
+            target: VariableTarget::at_send(ws, id),
+            store_cookies: ws.settings.store_cookies,
+            started: Instant::now(),
+        }
+    }
+}
 
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 const TOAST_INFO: Duration = Duration::from_secs(3);
 const TOAST_ERROR: Duration = Duration::from_secs(7);
 const MAX_TOASTS: usize = 4;
-const SIDEBAR_WIDTH: f32 = 290.0;
-const TAB_STRIP_HEIGHT: f32 = 36.0;
+const SIDEBAR_WIDTH: f32 = 284.0;
+const COMPACT_WINDOW: f32 = 680.0;
+const TAB_STRIP_HEIGHT: f32 = 42.0;
 const REQUEST_PANE_ID: &str = "rustman_request_pane";
 const REQUEST_PANE_ID_SIDE: &str = "rustman_request_pane_side";
 /// Smallest width of either pane in the side-by-side layout.
-const MIN_SIDE_PANE: f32 = 320.0;
+const MIN_SIDE_PANE: f32 = 360.0;
+/// Below this height two stacked editors can't both expose their controls.
+const MIN_STACK_HEIGHT: f32 = 360.0;
 const MIN_ZOOM: u16 = 50;
 const MAX_ZOOM: u16 = 200;
 
@@ -55,11 +104,12 @@ const MAX_ZOOM: u16 = 200;
 struct TabRuntime {
     editor: rustman_editor::EditorState,
     response: rustman_response::ResponseState,
-    result: Option<SendResult>,
+    result: Option<Result<Arc<ResponseData>, String>>,
+    // The channel belongs to this response only. Starting a new send drops it.
+    recheck: Option<Receiver<Vec<rustman_core::CheckResult>>>,
     generation: u64,
-    in_flight: Option<u64>,
-    /// History entry of the request that is in flight or was sent last.
-    history_entry: Option<NodeId>,
+    in_flight: Option<InFlight>,
+    compact_response: bool,
 }
 
 struct Toast {
@@ -71,6 +121,8 @@ struct Toast {
 
 pub struct App {
     ws: Workspace,
+    vault: storage::Vault,
+    _workspace_lock: Option<std::fs::File>,
     path: PathBuf,
     history: Vec<HistoryEntry>,
     history_path: PathBuf,
@@ -89,6 +141,8 @@ pub struct App {
     save_at: Option<Instant>,
     /// The last save failed (errors are toasted once per failure streak).
     save_failed: bool,
+    confirm_exit: bool,
+    discard_on_exit: bool,
     toasts: Vec<Toast>,
     applied_dark: Option<bool>,
     /// App logo for the top bar and the welcome screen; `None` when it could not be decoded.
@@ -96,6 +150,9 @@ pub struct App {
     logo_loaded: bool,
     /// Width the sidebar starts with.
     sidebar_width: f32,
+    /// On small displays the tree gets its own screen.
+    compact_sidebar: bool,
+    quick_url: String,
     /// Zoom (percent) that egui is set to; follows `settings.zoom_percent`.
     applied_zoom: u16,
     palette: palette::PaletteState,
@@ -108,28 +165,40 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let path = storage::default_path();
-        let (ws, warning) = storage::load(&path);
-        let (history, history_warning) = storage::load_history(&storage::history_path(&path));
-        let mut app = Self::with_workspace(ws, path, history);
-        for warning in [warning, history_warning].into_iter().flatten() {
-            app.toast_error(warning);
-        }
-        app.apply_theme(&cc.egui_ctx);
-        app
+    #[cfg(test)]
+    fn with_workspace(ws: Workspace, path: PathBuf, history: Vec<HistoryEntry>) -> Self {
+        static TEST_VAULT: std::sync::OnceLock<storage::Vault> = std::sync::OnceLock::new();
+        let vault =
+            TEST_VAULT.get_or_init(|| storage::Vault::password("only in test fixtures").unwrap());
+        Self::unlocked(ws, path, history, vault.clone(), None)
     }
 
-    fn with_workspace(mut ws: Workspace, path: PathBuf, history: Vec<HistoryEntry>) -> Self {
+    fn unlocked(
+        mut ws: Workspace,
+        path: PathBuf,
+        mut history: Vec<HistoryEntry>,
+        vault: storage::Vault,
+        lock: Option<std::fs::File>,
+    ) -> Self {
         sanitize_tabs(&mut ws);
+        // No running worker survives a restart. Repair entries left by an interrupted session.
+        let mut interrupted = false;
+        for entry in &mut history {
+            if entry.status.is_none() && entry.error.is_none() {
+                entry.error = Some("Interrupted".into());
+                interrupted = true;
+            }
+        }
         let (tx, rx) = channel();
         let history_path = storage::history_path(&path);
         Self {
             ws,
+            vault,
+            _workspace_lock: lock,
             path,
             history,
             history_path,
-            history_dirty: false,
+            history_dirty: interrupted,
             sidebar: Default::default(),
             env_win: Default::default(),
             settings_open: false,
@@ -139,13 +208,17 @@ impl App {
             tx,
             rx,
             next_gen: 0,
-            save_at: None,
+            save_at: interrupted.then(|| Instant::now() + SAVE_DELAY),
             save_failed: false,
+            confirm_exit: false,
+            discard_on_exit: false,
             toasts: Vec::new(),
             applied_dark: None,
             logo: None,
             logo_loaded: false,
             sidebar_width: SIDEBAR_WIDTH,
+            compact_sidebar: false,
+            quick_url: String::new(),
             applied_zoom: 100,
             palette: Default::default(),
             strip_active: None,
@@ -167,7 +240,7 @@ impl App {
             .frame(
                 Frame::new()
                     .fill(p.chrome)
-                    .inner_margin(Margin::symmetric(12, 7)),
+                    .inner_margin(Margin::symmetric(14, 10)),
             )
             .show_inside(ui, |ui| self.top_bar(ui));
 
@@ -181,33 +254,35 @@ impl App {
             )
             .show_inside(ui, |ui| {
                 let bar = ui.max_rect();
-                ui.painter()
-                    .hline(bar.x_range(), bar.top() - 0.5, Stroke::new(1.0, p.border));
+                ui.painter().hline(
+                    bar.x_range(),
+                    bar.top() - 0.5,
+                    Stroke::new(1.0_f32, p.border),
+                );
                 self.status_bar(ui);
             });
 
-        egui::Panel::left("rustman_sidebar")
-            .resizable(true)
-            .default_size(self.sidebar_width)
-            .size_range(220.0..=520.0)
-            .frame(Frame::new().fill(p.chrome).inner_margin(Margin::same(8)))
-            .show_inside(ui, |ui| {
-                let actions = rustman_sidebar::show(
-                    ui,
-                    &self.ws.collections,
-                    &self.history,
-                    &mut self.sidebar,
-                    self.ws.active_tab,
-                    now_ms(),
-                );
-                for action in actions {
-                    self.handle_sidebar(action, &ctx);
-                }
-            });
+        let width = ui.available_width();
+        let compact = width < COMPACT_WINDOW;
+        if !compact && !self.ws.settings.sidebar_hidden {
+            let panel = egui::Panel::left("rustman_sidebar")
+                .resizable(true)
+                .default_size(self.sidebar_width)
+                .size_range(220.0..=(width - 380.0).min(520.0))
+                .frame(Frame::new().fill(p.chrome).inner_margin(Margin::same(10)))
+                .show_inside(ui, |ui| self.draw_sidebar(ui));
+            self.sidebar_width = panel.response.rect.width();
+        }
 
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(p.bg))
-            .show_inside(ui, |ui| self.central(ui));
+        if compact && self.compact_sidebar {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.chrome).inner_margin(Margin::same(10)))
+                .show_inside(ui, |ui| self.draw_sidebar(ui));
+        } else {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.bg))
+                .show_inside(ui, |ui| self.central(ui));
+        }
 
         if rustman_panels::environments_window(
             &ctx,
@@ -237,6 +312,29 @@ impl App {
         self.autosave(&ctx);
     }
 
+    fn draw_sidebar(&mut self, ui: &mut Ui) {
+        let actions = rustman_sidebar::show(
+            ui,
+            &self.ws.collections,
+            &self.history,
+            &mut self.sidebar,
+            self.ws.active_tab,
+            now_ms(),
+        );
+        for action in actions {
+            self.handle_sidebar(action, ui.ctx());
+        }
+    }
+
+    fn toggle_sidebar(&mut self, ctx: &egui::Context) {
+        if ctx.content_rect().width() < COMPACT_WINDOW {
+            self.compact_sidebar = !self.compact_sidebar;
+        } else {
+            self.ws.settings.sidebar_hidden = !self.ws.settings.sidebar_hidden;
+            self.mark_dirty();
+        }
+    }
+
     /// Decodes the logo once and keeps it as a texture.
     fn load_logo(&mut self, ctx: &egui::Context) {
         if self.logo_loaded {
@@ -261,18 +359,24 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         let logo = self.logo.clone();
         let p = kit::pal(ui);
+        ui.set_height(32.0);
         let bar = ui.max_rect();
         // The search field in the middle opens the command palette; the sides need room first.
-        let pill_width = (bar.width() - 2.0 * 350.0).clamp(0.0, 400.0);
+        let narrow = bar.width() < 660.0;
+        let pill_width = (bar.width() - 2.0 * 332.0).clamp(0.0, 410.0);
+        let mut toggle_sidebar = false;
+        let mut new_request = false;
+        let mut search = false;
+        let cmd = cmd_key(ui.ctx());
         if pill_width >= 150.0 {
-            let rect = Rect::from_center_size(bar.center(), vec2(pill_width, kit::HEIGHT_SM));
+            let rect = Rect::from_center_size(bar.center(), vec2(pill_width, kit::HEIGHT_MD));
             let response = ui.interact(rect, Id::new("rustman_palette_pill"), Sense::click());
             let hover = kit::hover_amount(ui, &response);
             ui.painter().rect(
                 rect,
                 CornerRadius::same(kit::RADIUS_MD + 1),
                 p.input,
-                Stroke::new(1.0, kit::mix(p.border_strong, p.muted, hover * 0.6)),
+                Stroke::new(1.0_f32, kit::mix(p.border_strong, p.muted, hover * 0.6)),
                 StrokeKind::Inside,
             );
             kit::paint_icon(
@@ -307,7 +411,7 @@ impl App {
                 chip,
                 CornerRadius::same(kit::RADIUS_SM),
                 p.raised,
-                Stroke::new(1.0, p.border),
+                Stroke::new(1.0_f32, p.border),
                 StrokeKind::Inside,
             );
             ui.painter()
@@ -315,16 +419,41 @@ impl App {
             if response.clicked() {
                 self.open_palette();
             }
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Command palette")
+            });
             response.on_hover_text("Command palette");
         }
         egui::Sides::new().show(
             ui,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if let Some(logo) = &logo {
-                    paint_logo(ui, logo, 22.0);
+                if !narrow {
+                    if let Some(logo) = &logo {
+                        paint_logo(ui, logo, 28.0);
+                    }
+                    ui.label(kit::title_text(ui, "Rustman", 17.0));
+                    ui.add_space(6.0);
+                    ui.separator();
                 }
-                ui.label(kit::title_text(ui, "Rustman", 15.0));
+                toggle_sidebar =
+                    kit::icon_button(ui, Icon::Sidebar, &format!("Toggle sidebar  {cmd}B"))
+                        .clicked();
+                new_request = if narrow {
+                    kit::icon_button(ui, Icon::Plus, &format!("New request  {cmd}N"))
+                } else {
+                    kit::icon_text_button(ui, Icon::Plus, "New")
+                        .on_hover_text(format!("New request  {cmd}N"))
+                }
+                .clicked();
+                if pill_width < 150.0 {
+                    search = kit::icon_button(
+                        ui,
+                        Icon::Search,
+                        &format!("Search requests and commands  {cmd}K"),
+                    )
+                    .clicked();
+                }
             },
             |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -355,7 +484,8 @@ impl App {
                     .map_or("No Environment", |e| e.name.as_str())
                     .to_owned();
                 ComboBox::from_id_salt("rustman_active_env")
-                    .width(190.0)
+                    .width(if narrow { 140.0 } else { 180.0 })
+                    .truncate()
                     .selected_text(selected)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -376,6 +506,15 @@ impl App {
                 }
             },
         );
+        if toggle_sidebar {
+            self.toggle_sidebar(ui.ctx());
+        }
+        if new_request {
+            self.new_request_shortcut();
+        }
+        if search {
+            self.open_palette();
+        }
     }
 
     // ---- central area --------------------------------------------------------------------
@@ -400,15 +539,72 @@ impl App {
         let mut response_out = ResponseOutput::default();
 
         let focus_url = std::mem::take(&mut self.focus_url);
-        let side_by_side = self.ws.settings.layout == PaneLayout::SideBySide;
+        let side_by_side = self.ws.settings.layout == PaneLayout::SideBySide
+            && ui.available_width() >= 2.0 * MIN_SIDE_PANE;
         let request_margin = Margin {
-            left: 14,
-            right: 14,
+            left: 16,
+            right: 16,
             top: 10,
             bottom: 8,
         };
         let mut split = None;
-        if side_by_side {
+        let compact = !side_by_side && ui.available_height() < MIN_STACK_HEIGHT;
+        let mut show_response = true;
+        if compact {
+            let rt = self.tabs.entry(id).or_default();
+            if focus_url {
+                rt.compact_response = false;
+            }
+            Frame::new()
+                .inner_margin(Margin::symmetric(12, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        kit::segmented(
+                            ui,
+                            &mut rt.compact_response,
+                            &[
+                                (false, Some(Icon::Send), "Request"),
+                                (true, Some(Icon::Inbox), "Response"),
+                            ],
+                        );
+                        if rt.in_flight.is_some() {
+                            ui.spinner();
+                        } else if let Some(response) = rt
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok())
+                            .filter(|_| !rt.compact_response)
+                        {
+                            kit::pill(
+                                ui,
+                                &response.status.to_string(),
+                                kit::status_color(response.status),
+                            );
+                        }
+                    });
+                });
+            show_response = rt.compact_response;
+            if !show_response {
+                // In short windows the header and URL bar can scroll out of the way too.
+                egui::CentralPanel::default()
+                    .frame(Frame::new().inner_margin(Margin::symmetric(12, 2)))
+                    .show_inside(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt(("compact_request", id))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                editor_out = editor_pane(
+                                    ui,
+                                    &mut self.ws,
+                                    &mut self.tabs,
+                                    id,
+                                    &hint,
+                                    focus_url,
+                                );
+                            });
+                    });
+            }
+        } else if side_by_side {
             let width = ui.available_width();
             let max_width = (width - MIN_SIDE_PANE).max(MIN_SIDE_PANE);
             egui::Panel::left(REQUEST_PANE_ID_SIDE)
@@ -436,16 +632,23 @@ impl App {
             split = Some(pane.response.rect);
         }
 
-        egui::CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin {
-                left: 14,
-                right: 14,
-                top: 8,
-                bottom: 10,
-            }))
-            .show_inside(ui, |ui| {
-                response_out = response_pane(ui, &mut self.tabs, id);
-            });
+        if show_response {
+            let margin = if compact {
+                Margin::symmetric(12, 2)
+            } else {
+                Margin {
+                    left: 16,
+                    right: 16,
+                    top: 8,
+                    bottom: 10,
+                }
+            };
+            egui::CentralPanel::default()
+                .frame(Frame::new().inner_margin(margin))
+                .show_inside(ui, |ui| {
+                    response_out = response_pane(ui, &mut self.tabs, id);
+                });
+        }
         if let Some(split) = split {
             paint_split_grip(ui, split);
         }
@@ -455,6 +658,8 @@ impl App {
         }
         if editor_out.send {
             self.send(id, &ctx);
+        } else if editor_out.recheck {
+            self.recheck(id, &ctx);
         }
         if editor_out.cancel || response_out.cancel {
             self.cancel(id);
@@ -534,90 +739,161 @@ impl App {
         let prepared = self.prepare_request(id);
         self.next_gen += 1;
         let generation = self.next_gen;
-        let settings = self.ws.settings.clone();
-        let jar = self.ws.cookies.clone();
         let entry = self.record_history(id, &prepared);
         let rt = self.tabs.entry(id).or_default();
         rt.generation = generation;
-        rt.history_entry = entry;
-        let failure = match prepared {
-            Err(e) => {
-                rt.in_flight = None;
-                rt.result = Some(Err(e.clone()));
-                Some(e)
-            }
-            Ok(prepared) => {
-                let tx = self.tx.clone();
-                let repaint = ctx.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("rustman-request".into())
-                    .spawn(move || {
-                        let result = engine::execute(&prepared, &settings, &jar);
-                        // The receiver only disappears when the app is closing.
-                        let _ = tx.send((id, generation, result));
-                        repaint.request_repaint();
+        rt.compact_response = true;
+        rt.recheck = None;
+        rt.response.sending();
+        rt.result = None;
+        let result = prepared.and_then(|prepared| {
+            let item = tree::find_request(&self.ws.collections, id).ok_or("Request not found")?;
+            let rules = item.request.extract.clone();
+            let checks = item.request.checks.clone();
+            let jar = self.ws.cookies.clone();
+            let flight = InFlight::new(&self.ws, id, entry);
+            let worker = flight.task.clone();
+            let tx = self.tx.clone();
+            let repaint = ctx.clone();
+            std::thread::Builder::new()
+                .name("rustman-request".into())
+                .spawn(move || {
+                    let mut result = worker.execute(&prepared, &jar);
+                    let extracted = match &mut result {
+                        Ok(resp) => engine::checks::evaluate(resp, &checks, &rules),
+                        Err(_) => Vec::new(),
+                    };
+                    let _ = tx.send(SendMessage {
+                        id,
+                        generation,
+                        result,
+                        extracted,
                     });
-                match spawned {
-                    Ok(_) => {
-                        rt.in_flight = Some(generation);
-                        rt.result = None;
-                        None
-                    }
-                    Err(e) => {
-                        let message = format!("Could not start the request: {e}");
-                        rt.in_flight = None;
-                        rt.result = Some(Err(message.clone()));
-                        Some(message)
-                    }
-                }
+                    repaint.request_repaint();
+                })
+                .map_err(|e| format!("Could not start the request: {e}"))?;
+            Ok(flight)
+        });
+        match result {
+            Ok(flight) => rt.in_flight = Some(flight),
+            Err(error) => {
+                rt.result = Some(Err(error.clone()));
+                self.update_history(entry, &Err(error));
             }
-        };
-        if let Some(message) = failure {
-            self.update_history(entry, &Err(message));
         }
     }
 
     fn cancel(&mut self, id: NodeId) {
+        if let Some(flight) = self.tabs.get_mut(&id).and_then(|rt| rt.in_flight.take()) {
+            flight.task.cancel();
+            self.update_history(flight.entry, &Err("Cancelled".to_owned()));
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        let ids: Vec<_> = self.tabs.keys().copied().collect();
+        for id in ids {
+            self.cancel(id);
+        }
+    }
+
+    fn recheck(&mut self, id: NodeId, ctx: &egui::Context) {
         let Some(rt) = self.tabs.get_mut(&id) else {
             return;
         };
-        if rt.in_flight.take().is_some() {
-            let entry = rt.history_entry;
-            self.update_history(entry, &Err("Cancelled".to_owned()));
+        let Some(Ok(response)) = &rt.result else {
+            return;
+        };
+        let Some(item) = tree::find_request(&self.ws.collections, id) else {
+            return;
+        };
+        if rt.recheck.is_some() || !item.request.checks.iter().any(|c| c.enabled) {
+            return;
+        }
+        let response = Arc::clone(response);
+        let checks = item.request.checks.clone();
+        let repaint = ctx.clone();
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new()
+            .name("rustman-checks".into())
+            .spawn(move || {
+                let results = engine::checks::recheck(&response, &checks);
+                drop(response);
+                let _ = tx.send(results);
+                repaint.request_repaint();
+            });
+        match spawned {
+            Ok(_) => rt.recheck = Some(rx),
+            Err(error) => self.toast_error(format!("Could not run checks. {error}")),
+        }
+    }
+
+    fn poll_rechecks(&mut self) {
+        let mut failed = false;
+        for rt in self.tabs.values_mut() {
+            let Some(rx) = &rt.recheck else {
+                continue;
+            };
+            match rx.try_recv() {
+                Ok(results) => {
+                    if let Some(Ok(response)) = &mut rt.result {
+                        Arc::make_mut(response).checks = results;
+                        rt.response.rechecked();
+                        rt.compact_response = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => failed = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+            }
+            rt.recheck = None;
+        }
+        if failed {
+            self.toast_error("The response checks stopped before returning a result");
         }
     }
 
     fn poll_responses(&mut self) {
-        while let Ok((id, generation, result)) = self.rx.try_recv() {
+        self.poll_rechecks();
+        while let Ok(SendMessage {
+            id,
+            generation,
+            result,
+            extracted,
+        }) = self.rx.try_recv()
+        {
             let Some(rt) = self.tabs.get_mut(&id) else {
                 continue;
             };
-            if rt.in_flight != Some(generation) {
+            if rt.generation != generation {
                 continue;
             }
-            rt.in_flight = None;
-            rt.generation = generation;
-            let entry = rt.history_entry;
-            self.update_history(entry, &result);
+            let Some(flight) = rt.in_flight.take() else {
+                continue;
+            };
+            self.update_history(flight.entry, &result);
             if let Ok(resp) = &result {
-                self.apply_response(id, resp);
+                self.apply_response(flight, resp, extracted);
             }
             if let Some(rt) = self.tabs.get_mut(&id) {
-                rt.result = Some(result);
+                rt.result = Some(result.map(Arc::new));
             }
         }
     }
 
-    /// Stores the cookies the response set and runs the request's extraction rules.
-    fn apply_response(&mut self, id: NodeId, resp: &ResponseData) {
+    fn apply_response(
+        &mut self,
+        flight: InFlight,
+        resp: &ResponseData,
+        extracted: engine::extract::Outcomes,
+    ) {
         let mut changed = false;
-        if self.ws.settings.store_cookies {
+        if flight.store_cookies && self.ws.settings.store_cookies {
             let now = rustman_cookies::now_secs();
             for cookie in &resp.set_cookies {
                 changed |= rustman_cookies::store(&mut self.ws.cookies, cookie.clone(), now);
             }
         }
-        let (set, failed) = apply_extractions(&mut self.ws, id, resp);
+        let (set, failed) = apply_extractions(&mut self.ws, flight.target, extracted);
         if !set.is_empty() {
             changed = true;
             self.toast_info(format!("Set variables: {}", set.join(", ")));
@@ -703,7 +979,13 @@ impl App {
     }
 
     /// Adds `item` to the collection chosen by `collection_for_new` and opens it in a tab.
-    fn add_request(&mut self, source: Option<NodeId>, fallback_name: &str, item: RequestItem) {
+    fn add_request(&mut self, source: Option<NodeId>, fallback_name: &str, mut item: RequestItem) {
+        // A fallback collection only determines where the draft is saved. It
+        // may carry credentials for a completely different service.
+        let source = source.filter(|id| tree::find_request(&self.ws.collections, *id).is_some());
+        if source.is_none() && item.request.auth.kind == AuthKind::Inherit {
+            item.request.auth.kind = AuthKind::None;
+        }
         let parent = self.collection_for_new(source, fallback_name);
         let id = item.id;
         if tree::add_child(&mut self.ws.collections, parent, Node::Request(item)) {
@@ -796,15 +1078,13 @@ impl App {
             else {
                 return;
             };
-            std::fs::write(&path, &resp.body)
-                .map(|()| {
-                    format!(
-                        "Saved {} to {}",
-                        kit::human_size(resp.body.len()),
-                        path.display()
-                    )
-                })
-                .map_err(|e| format!("Could not save the file: {e}"))
+            storage::write_export(&self.path, &path, &resp.body).map(|()| {
+                format!(
+                    "Saved {} to {}",
+                    kit::human_size(resp.body.len()),
+                    path.display()
+                )
+            })
         };
         match outcome {
             Ok(msg) => self.toast_info(msg),
@@ -917,26 +1197,12 @@ impl App {
 
     /// New request in the active tab's collection, else the first one, else a new collection.
     fn new_request_shortcut(&mut self) {
-        let cols = &self.ws.collections;
-        let parent = self
-            .ws
-            .active_tab
-            .and_then(|a| tree::collection_of(cols, a))
-            .or_else(|| cols.first())
-            .map(|c| c.id);
-        let parent = match parent {
-            Some(id) => id,
-            None => {
-                let col = Folder::new_collection("My Collection");
-                let id = col.id;
-                self.ws.collections.push(col);
-                id
-            }
-        };
-        self.new_request_in(parent);
+        self.add_request(None, "My Collection", RequestItem::new("New Request"));
+        self.focus_url = true;
     }
 
     fn open_tab(&mut self, id: NodeId) {
+        self.compact_sidebar = false;
         if tree::find(&self.ws.collections, id).is_none() {
             return;
         }
@@ -950,6 +1216,7 @@ impl App {
     }
 
     fn close_tab(&mut self, id: NodeId) {
+        self.cancel(id);
         self.tabs.remove(&id);
         let Some(pos) = self.ws.open_tabs.iter().position(|t| *t == id) else {
             return;
@@ -1004,22 +1271,25 @@ impl App {
         let json = rustman_postman::export_collection(col);
         let file_name = format!("{}.postman_collection.json", safe_file_name(&col.name));
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export collection")
+            .set_title("Export collection as plain JSON, including credentials")
             .add_filter("Postman collection", &["json"])
             .set_file_name(file_name)
             .save_file()
         else {
             return;
         };
-        match std::fs::write(&path, json) {
+        match storage::write_export(&self.path, &path, json.as_bytes()) {
             Ok(()) => self.toast_info(format!("Exported to {}", path.display())),
-            Err(e) => self.toast_error(format!("Could not write the file: {e}")),
+            Err(e) => self.toast_error(e),
         }
     }
 
     // ---- shortcuts, theme, toasts, saving ------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.palette.open && ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return;
+        }
         const NUMBERS: [Key; 9] = [
             Key::Num1,
             Key::Num2,
@@ -1060,7 +1330,21 @@ impl App {
             }
             return;
         }
-        if send {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.toggle_sidebar(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            if let Some(tab) = self.active_request().and_then(|id| self.tabs.get_mut(&id)) {
+                if let Some(Ok(resp)) = &tab.result {
+                    if !resp.body.is_empty() {
+                        tab.compact_response = true;
+                        tab.response.find(None);
+                        self.compact_sidebar = false;
+                    }
+                }
+            }
+        }
+        if send && !(ctx.content_rect().width() < COMPACT_WINDOW && self.compact_sidebar) {
             if let Some(id) = self.active_request() {
                 self.send(id, ctx);
             }
@@ -1079,7 +1363,8 @@ impl App {
         if palette {
             self.open_palette();
         }
-        if focus_url && self.active_request().is_some() {
+        if focus_url && (self.active_request().is_some() || self.ws.active_tab.is_none()) {
+            self.compact_sidebar = false;
             self.focus_url = true;
         }
         if prev_tab {
@@ -1177,7 +1462,7 @@ impl App {
                         ui.set_opacity(eased * vanish);
                         Frame::new()
                             .fill(p.window)
-                            .stroke(Stroke::new(1.0, kit::mix(p.border_strong, color, 0.45)))
+                            .stroke(Stroke::new(1.0_f32, kit::mix(p.border_strong, color, 0.45)))
                             .corner_radius(CornerRadius::same(kit::RADIUS_LG))
                             .shadow(ui.visuals().popup_shadow)
                             .inner_margin(Margin::symmetric(12, 10))
@@ -1218,9 +1503,9 @@ impl App {
 
     /// Saves now. On failure the changes stay pending and the save is retried later.
     fn save_now(&mut self, announce: bool) {
-        let saved = storage::save(&self.path, &self.ws).and_then(|()| {
+        let saved = self.vault.save(&self.path, &self.ws).and_then(|()| {
             if self.history_dirty {
-                storage::save_history(&self.history_path, &self.history)
+                self.vault.save_history(&self.history_path, &self.history)
             } else {
                 Ok(())
             }
@@ -1230,6 +1515,7 @@ impl App {
                 self.history_dirty = false;
                 self.save_at = None;
                 self.save_failed = false;
+                self.confirm_exit = false;
                 if announce {
                     self.toast_info("Workspace saved");
                 }
@@ -1245,25 +1531,61 @@ impl App {
     }
 
     fn autosave(&mut self, ctx: &egui::Context) {
-        let Some(due) = self.save_at else {
-            return;
-        };
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_now(false);
+        if self.discard_on_exit {
             return;
         }
-        let now = Instant::now();
-        if now >= due {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.cancel_all();
+            if self.save_at.is_some() {
+                self.save_now(false);
+            }
+            if self.save_failed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_exit = true;
+            }
+        } else if self.save_at.is_some_and(|due| Instant::now() >= due) {
             self.save_now(false);
-        } else {
-            ctx.request_repaint_after(due - now);
+        }
+        if let Some(due) = self.save_at {
+            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+        if self.confirm_exit {
+            self.unsaved_dialog(ctx);
         }
     }
-}
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.frame(ui);
+    fn unsaved_dialog(&mut self, ctx: &egui::Context) {
+        let dialog = egui::Modal::new(Id::new("rustman_unsaved_exit")).show(ctx, |ui| {
+            ui.set_width(384.0);
+            ui.label(kit::title_text(ui, "Changes could not be saved", 18.));
+            ui.label("Your last changes may be lost if you close Rustman now.");
+            ui.label(
+                RichText::new(self.path.display().to_string())
+                    .small()
+                    .color(kit::muted(ui)),
+            );
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                let stay = kit::ghost_button(ui, "Keep editing").clicked();
+                let discard = kit::danger_button(ui, "Close without saving").clicked();
+                let retry = kit::accent_button(ui, "Retry").clicked();
+                (stay, discard, retry)
+            })
+            .inner
+        });
+        let (stay, discard, retry) = dialog.inner;
+        if discard {
+            self.confirm_exit = false;
+            self.discard_on_exit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if retry {
+            self.save_now(true);
+            if !self.save_failed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if stay || dialog.should_close() {
+            self.confirm_exit = false;
+        }
     }
 }
 
@@ -1312,12 +1634,14 @@ fn zoom_step(setting: u16, applied: u16, current: u16) -> ZoomStep {
 fn record_result(entry: &mut HistoryEntry, result: &SendResult) {
     match result {
         Ok(resp) => {
+            entry.checks = rustman_core::CheckSummary::from_results(&resp.checks);
             entry.status = Some(resp.status);
             entry.error = None;
             entry.elapsed_ms = resp.elapsed_ms;
             entry.size = resp.body.len() as u64;
         }
         Err(e) => {
+            entry.checks = None;
             entry.status = None;
             entry.error = Some(e.clone());
             entry.elapsed_ms = 0;
@@ -1351,20 +1675,16 @@ fn item_from_curl(parsed: ParsedCurl) -> RequestItem {
     item
 }
 
-/// Runs the request's extraction rules on `resp` and stores the values in the active
-/// environment, or in the variables of the request's collection when none is active.
-/// Returns the names of the variables that were set and the messages of the rules that failed.
+/// Apply only to the original destination. A removed environment must never silently
+/// redirect extracted credentials into another environment or the collection.
 fn apply_extractions(
     ws: &mut Workspace,
-    request_id: NodeId,
-    resp: &ResponseData,
+    target: Option<VariableTarget>,
+    outcomes: engine::extract::Outcomes,
 ) -> (Vec<String>, Vec<String>) {
-    let Some(item) = tree::find_request(&ws.collections, request_id) else {
-        return (Vec::new(), Vec::new());
-    };
     let mut updates = Vec::new();
     let mut failed = Vec::new();
-    for outcome in engine::extract::run_extractions(&item.request.extract, resp) {
+    for outcome in outcomes {
         match outcome {
             Ok(update) => updates.push(update),
             Err(message) => failed.push(message),
@@ -1373,22 +1693,18 @@ fn apply_extractions(
     if updates.is_empty() {
         return (Vec::new(), failed);
     }
-    let target = match ws.active_environment {
-        Some(env_id) => ws
+    let target = match target {
+        Some(VariableTarget::Environment(id)) => ws
             .environments
             .iter_mut()
-            .find(|e| e.id == env_id)
+            .find(|e| e.id == id)
             .map(|e| &mut e.variables),
+        Some(VariableTarget::Collection(id)) => ws
+            .collections
+            .iter_mut()
+            .find(|c| c.id == id)
+            .map(|c| &mut c.variables),
         None => None,
-    };
-    let target = match target {
-        Some(vars) => Some(vars),
-        None => {
-            let collection = tree::collection_of(&ws.collections, request_id).map(|c| c.id);
-            collection
-                .and_then(|id| tree::find_folder_mut(&mut ws.collections, id))
-                .map(|c| &mut c.variables)
-        }
     };
     match target {
         Some(vars) => {
@@ -1396,7 +1712,7 @@ fn apply_extractions(
             (updates.into_iter().map(|(name, _)| name).collect(), failed)
         }
         None => {
-            failed.push("No environment or collection to store variables in".to_owned());
+            failed.push("The original environment or collection no longer exists".to_owned());
             (Vec::new(), failed)
         }
     }
@@ -1412,16 +1728,36 @@ fn editor_pane(
     focus_url: bool,
 ) -> EditorOutput {
     let rt = tabs.entry(id).or_default();
-    if focus_url {
-        // The editor derives the URL field id from the tab-scoped ui id.
-        let url_id = ui.id().with(id).with("url");
-        ui.memory_mut(|m| m.request_focus(url_id));
-    }
+    let path = tree::ancestors(&ws.collections, id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|folder| folder.name.as_str())
+        .collect::<Vec<_>>()
+        .join("   /   ");
     match tree::find_request_mut(&mut ws.collections, id) {
         // Scope widget ids per request so focus and undo history stay in their tab.
         Some(item) => {
             ui.push_id(id, |ui| {
-                rustman_editor::show(ui, item, &mut rt.editor, rt.in_flight.is_some(), hint)
+                if focus_url {
+                    let field = ui.make_persistent_id("url");
+                    ui.memory_mut(|m| m.request_focus(field));
+                }
+                let recheck = if rt.recheck.is_some() {
+                    Recheck::Running
+                } else if matches!(rt.result, Some(Ok(_))) {
+                    Recheck::Ready
+                } else {
+                    Recheck::Unavailable
+                };
+                rustman_editor::show_with_path(
+                    ui,
+                    item,
+                    &mut rt.editor,
+                    rt.in_flight.is_some(),
+                    hint,
+                    &path,
+                    recheck,
+                )
             })
             .inner
         }
@@ -1436,8 +1772,8 @@ fn response_pane(
     id: NodeId,
 ) -> ResponseOutput {
     let rt = tabs.entry(id).or_default();
-    let view = if rt.in_flight.is_some() {
-        ResponseView::Loading
+    let view = if let Some(flight) = &rt.in_flight {
+        ResponseView::Loading(flight.started.elapsed().as_millis() as u64)
     } else {
         match &rt.result {
             None => ResponseView::Empty,
@@ -1471,7 +1807,7 @@ fn paint_split_grip(ui: &Ui, pane: Rect) {
         grip,
         CornerRadius::same(2),
         color,
-        Stroke::new(1.0, p.bg),
+        Stroke::new(1.0_f32, p.bg),
         StrokeKind::Outside,
     );
 }
@@ -1565,7 +1901,7 @@ mod tests {
     use super::*;
     use rustman_core::{Auth, ExtractSource, Extraction, Settings};
 
-    fn temp_path(name: &str) -> PathBuf {
+    pub(super) fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("rustman-app-{}-{}", std::process::id(), name))
             .join("workspace.json")
@@ -1649,6 +1985,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_cancels_window_close_and_retries_with_data_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        let path = blocker.join("workspace.json");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mut app = App::with_workspace(Workspace::default(), path.clone(), vec![]);
+        app.mark_dirty();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let output = ctx.run_ui(input, |ui| app.frame(ui));
+        assert!(output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)));
+        assert!(app.save_at.is_some() && app.confirm_exit);
+        std::fs::remove_file(blocker).unwrap();
+        app.save_at = Some(Instant::now());
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.frame(ui));
+        assert!(path.exists());
+        assert!(!app.save_failed && !app.confirm_exit);
+        assert!(app.save_at.is_none());
+    }
+
+    #[test]
     fn headless_frames_do_not_panic() {
         let path = temp_path("headless");
         let mut ws = rustman_store::sample::sample_workspace();
@@ -1682,7 +2048,7 @@ mod tests {
         if let Some(id) = request {
             app.open_tab(id);
             let rt = app.tabs.entry(id).or_default();
-            rt.result = Some(Ok(ResponseData {
+            rt.result = Some(Ok(Arc::new(ResponseData {
                 status: 200,
                 status_text: "OK".into(),
                 headers: vec![("Content-Type".into(), "application/json".into())],
@@ -1690,7 +2056,7 @@ mod tests {
                 elapsed_ms: 12,
                 final_url: "http://h/".into(),
                 ..ResponseData::default()
-            }));
+            })));
             rt.generation = 1;
             run(&mut app);
             app.tabs.entry(id).or_default().result = Some(Err("boom".into()));
@@ -1708,7 +2074,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
     }
 
-    fn json_response(body: &str) -> ResponseData {
+    pub(super) fn json_response(body: &str) -> ResponseData {
         ResponseData {
             status: 200,
             status_text: "OK".into(),
@@ -1719,7 +2085,7 @@ mod tests {
         }
     }
 
-    fn rule(variable: &str, source: ExtractSource, path: &str) -> Extraction {
+    pub(super) fn rule(variable: &str, source: ExtractSource, path: &str) -> Extraction {
         Extraction {
             enabled: true,
             variable: variable.into(),
@@ -1729,7 +2095,7 @@ mod tests {
     }
 
     /// Workspace with one collection holding one request with `rules`.
-    fn workspace_with_request(rules: Vec<Extraction>) -> (Workspace, NodeId) {
+    pub(super) fn workspace_with_request(rules: Vec<Extraction>) -> (Workspace, NodeId) {
         let mut ws = Workspace::default();
         let mut col = Folder::new_collection("C");
         let mut req = RequestItem::new("Login");
@@ -1790,7 +2156,15 @@ mod tests {
         ];
         let (mut ws, id) = workspace_with_request(rules);
         let resp = json_response(r#"{"data":{"token":"abc"}}"#);
-        let (set, failed) = apply_extractions(&mut ws, id, &resp);
+        let target = VariableTarget::at_send(&ws, id);
+        let outcomes = engine::extract::run_extractions(
+            &tree::find_request(&ws.collections, id)
+                .unwrap()
+                .request
+                .extract,
+            &resp,
+        );
+        let (set, failed) = apply_extractions(&mut ws, target, outcomes);
         assert_eq!(set, ["token", "trace"]);
         assert_eq!(failed.len(), 1);
         let vars = &ws.collections[0].variables;
@@ -1815,7 +2189,15 @@ mod tests {
         };
         ws.active_environment = Some(env.id);
         ws.environments.push(env);
-        let (set, failed) = apply_extractions(&mut ws, id, &json_response("{}"));
+        let target = VariableTarget::at_send(&ws, id);
+        let outcomes = engine::extract::run_extractions(
+            &tree::find_request(&ws.collections, id)
+                .unwrap()
+                .request
+                .extract,
+            &json_response("{}"),
+        );
+        let (set, failed) = apply_extractions(&mut ws, target, outcomes);
         assert_eq!(set, ["code"]);
         assert!(failed.is_empty());
         assert_eq!(ws.environments[0].variables[0].value, "200");
@@ -1915,8 +2297,7 @@ mod tests {
         let prepared = app.prepare_request(id);
         let entry = app.record_history(id, &prepared);
         let rt = app.tabs.entry(id).or_default();
-        rt.in_flight = Some(1);
-        rt.history_entry = entry;
+        rt.in_flight = Some(InFlight::new(&app.ws, id, entry));
         app.cancel(id);
         assert_eq!(app.history[0].error.as_deref(), Some("Cancelled"));
         assert!(app.tabs.get(&id).is_some_and(|t| t.in_flight.is_none()));
@@ -2044,6 +2425,148 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_shortcut_persists_only_for_wide_windows() {
+        let mut app = screenshots::sample_app("keyboard-sidebar");
+        let ctx = egui::Context::default();
+        for width in [1120., 510.] {
+            let mut input = key_press(Key::B, command_modifiers());
+            input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 550.)));
+            let _ = ctx.run_ui(input, |ui| app.frame(ui));
+            assert!(app.ws.settings.sidebar_hidden);
+            assert_eq!(app.compact_sidebar, width < COMPACT_WINDOW);
+        }
+        assert!(app.save_at.is_some());
+    }
+
+    #[test]
+    fn quick_entry_shortcut_and_enter_open_a_draft_without_a_send() {
+        let mut app = screenshots::sample_app("keyboard-quick");
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(key_press(Key::L, command_modifiers()), |ui| app.frame(ui));
+        assert!(ctx.memory(|m| m.has_focus(Id::new("rustman_quick_entry"))));
+        let paste = egui::RawInput {
+            events: vec![egui::Event::Paste("https://example.test?x=y".into())],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(paste, |ui| app.frame(ui));
+        assert_eq!(app.quick_url, "https://example.test?x=y");
+        let _ = ctx.run_ui(key_press(Key::Enter, Modifiers::NONE), |ui| app.frame(ui));
+        let _ = ctx.run_ui(Default::default(), |ui| app.frame(ui));
+        let id = app.active_request().expect("the draft opens");
+        assert_eq!(
+            tree::find_request(&app.ws.collections, id)
+                .unwrap()
+                .request
+                .params[0]
+                .value,
+            "y"
+        );
+        assert!(app.history.is_empty());
+        assert!(app.tabs[&id].in_flight.is_none());
+    }
+
+    #[test]
+    fn multiline_curl_paste_opens_the_import_preview() {
+        let mut app = screenshots::sample_app("keyboard-curl");
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(key_press(Key::L, command_modifiers()), |ui| app.frame(ui));
+        let paste = egui::RawInput {
+            events: vec![egui::Event::Paste(
+                "curl https://example.test \\\n -X POST".into(),
+            )],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(paste, |ui| app.frame(ui));
+        assert!(app.curl_import.open);
+        assert!(app.quick_url.is_empty());
+        assert!(app.history.is_empty() && app.ws.open_tabs.is_empty());
+    }
+
+    #[test]
+    fn find_shortcut_selects_response_and_enter_never_sends() {
+        let mut app = screenshots::sample_app("keyboard-find");
+        let id = screenshots::open_with(
+            &mut app,
+            "Create JSON",
+            Some(Ok(screenshots::json_response())),
+            rustman_editor::RequestTab::Body,
+        );
+        app.tabs.get_mut(&id).unwrap().response.select_checks();
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| app.frame(ui));
+        let _ = ctx.run_ui(key_press(Key::F, command_modifiers()), |ui| app.frame(ui));
+        let focus = ctx.memory(|m| m.focused()).expect("search takes focus");
+        assert!(app.tabs[&id].compact_response);
+        let text = egui::RawInput {
+            events: vec![egui::Event::Text("Rustman".into())],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(text, |ui| app.frame(ui));
+        let _ = ctx.run_ui(key_press(Key::Enter, Modifiers::NONE), |ui| app.frame(ui));
+        assert!(ctx.memory(|m| m.has_focus(focus)));
+        assert!(app.tabs[&id].in_flight.is_none() && app.history.is_empty());
+        let _ = ctx.run_ui(key_press(Key::Escape, Modifiers::NONE), |ui| app.frame(ui));
+        assert!(!ctx.memory(|m| m.has_focus(focus)));
+        let _ = ctx.run_ui(key_press(Key::L, command_modifiers()), |ui| app.frame(ui));
+        assert!(ctx.memory(|m| m.focused()).is_some_and(|id| id != focus));
+    }
+
+    #[test]
+    fn new_request_shortcut_focuses_the_url_even_with_the_sidebar_hidden() {
+        let mut app = screenshots::sample_app("keyboard-new");
+        app.ws.settings.sidebar_hidden = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(key_press(Key::N, command_modifiers()), |ui| app.frame(ui));
+        let input = egui::RawInput {
+            events: vec![egui::Event::Text("https://example.test/".into())],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.frame(ui));
+        let id = app.active_request().unwrap();
+        assert_eq!(
+            tree::find_request(&app.ws.collections, id)
+                .unwrap()
+                .request
+                .url,
+            "https://example.test/"
+        );
+    }
+
+    #[test]
+    fn invalid_curl_paste_does_not_replace_an_existing_url_or_its_params() {
+        let mut app = screenshots::sample_app("paste-url");
+        let ctx = egui::Context::default();
+        let id = screenshots::open_with(
+            &mut app,
+            "List query",
+            None,
+            rustman_editor::RequestTab::Params,
+        );
+        let before = tree::find_request(&app.ws.collections, id).unwrap().clone();
+        let _ = ctx.run_ui(key_press(Key::L, command_modifiers()), |ui| app.frame(ui));
+        for text in [
+            "curl -H 'unfinished",
+            "curl -X PUT 'https://example.test/data?x=3'",
+        ] {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Paste(text.into())],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.frame(ui));
+            let item = tree::find_request(&app.ws.collections, id).unwrap();
+            if text.contains("unfinished") {
+                assert_eq!(item, &before);
+                assert!(app.toasts.last().unwrap().error);
+            } else {
+                assert_eq!(item.request.method, rustman_core::Method::Put);
+                assert_eq!(item.request.params[0].value, "3");
+                assert_eq!(item.request.checks, before.request.checks);
+            }
+            assert!(app.history.is_empty());
+        }
+    }
+
+    #[test]
     fn shortcuts_are_blocked_while_the_palette_is_open() {
         let (mut app, _) = sample_app_with_tabs("palette-modal");
         let ctx = egui::Context::default();
@@ -2098,6 +2621,10 @@ mod tests {
             palette::Target::Command(palette::Command::ClearHistory),
             &ctx,
         );
+        // Clearing from the palette also needs an explicit confirmation.
+        assert_eq!(app.history.len(), 1);
+        assert!(!app.history_dirty);
+        app.handle_sidebar(SidebarAction::HistoryClear, &ctx);
         assert!(app.history.is_empty());
         assert!(app.history_dirty);
         let before = app.ws.collections[0].items.len();

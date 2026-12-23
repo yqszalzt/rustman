@@ -4,24 +4,24 @@ use std::collections::HashSet;
 
 use egui::epaint::Shadow;
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragAndDrop, FontId,
-    Frame, Id, Key, LayerId, Layout, Margin, Modal, Order, Painter, Popup, Rect, Response,
-    RichText, ScrollArea, Sense, Sides, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
+    pos2, vec2, Align, Button, Color32, CornerRadius, CursorIcon, DragAndDrop, FontId, Frame, Id,
+    Key, LayerId, Layout, Margin, Modal, Order, Painter, Popup, Rect, Response, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
 };
 use rustman_core::{Folder, HistoryEntry, Node, NodeId, RequestItem};
 use rustman_ui_kit::{
     accent_button, danger_button, elided, empty_state, ghost_button, hover_amount, icon,
-    icon_button, method_color, method_short, mix, muted, paint_icon, pal, readable, segmented,
-    semibold_font, small_icon_button, title_text, Icon, ACCENT, DANGER, HEIGHT_MD, HEIGHT_SM,
-    RADIUS_MD, RADIUS_SM,
+    icon_button, mix, muted, paint_icon, paint_method_tag, pal, segmented_full, semibold_font,
+    small_icon_button, title_text, Icon, ACCENT, DANGER, HEIGHT_MD, METHOD_TAG_WIDTH, RADIUS_MD,
+    RADIUS_SM,
 };
 
 mod history;
 
-const ROW_HEIGHT: f32 = HEIGHT_SM;
+const ROW_HEIGHT: f32 = 33.0;
 const INDENT: f32 = 14.0;
 const LEFT_PAD: f32 = 8.0;
-const METHOD_COLUMN: f32 = 40.0;
+const METHOD_COLUMN: f32 = METHOD_TAG_WIDTH + 9.0;
 const FOLDER_NAME_OFFSET: f32 = 38.0;
 const RIGHT_PAD: f32 = 8.0;
 
@@ -53,6 +53,11 @@ impl SidebarState {
         } else {
             Mode::Collections
         };
+    }
+
+    pub fn confirm_clear_history(&mut self) {
+        self.mode = Mode::History;
+        self.history_confirm = Some(history::HistoryConfirm::Clear);
     }
 
     pub fn start_rename(&mut self, id: NodeId, current_name: &str) {
@@ -108,51 +113,46 @@ pub fn show(
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
 
-    let current = state.mode;
-    let mut next = current;
-    let mut ask_clear = false;
-    let has_history = !history.is_empty();
-    Sides::new().show(
+    let icons = ui.available_width() >= 224.0;
+    segmented_full(
         ui,
-        |ui| {
-            segmented(
-                ui,
-                &mut next,
-                &[
-                    (Mode::Collections, None, "Collections"),
-                    (Mode::History, None, "History"),
-                ],
-            );
-        },
-        |ui| match current {
-            Mode::Collections => {
-                let button = icon_button(ui, Icon::Plus, "New collection or import");
-                Popup::menu(&button).show(|ui| {
-                    if menu_item(ui, RichText::new("New collection")) {
-                        actions.push(SidebarAction::NewCollection);
-                    }
-                    if menu_item(ui, RichText::new("Import Postman collection…")) {
-                        actions.push(SidebarAction::Import);
-                    }
-                    if menu_item(ui, RichText::new("Import cURL…")) {
-                        actions.push(SidebarAction::ImportCurl);
-                    }
-                });
-            }
-            Mode::History => {
-                if has_history && ghost_button(ui, "Clear").clicked() {
-                    ask_clear = true;
-                }
-            }
-        },
+        &mut state.mode,
+        &[
+            (
+                Mode::Collections,
+                icons.then_some(Icon::Collection),
+                "Collections",
+            ),
+            (Mode::History, icons.then_some(Icon::Clock), "History"),
+        ],
     );
-    state.mode = next;
-    if ask_clear {
-        state.history_confirm = Some(history::HistoryConfirm::Clear);
-    }
-
-    search_field(ui, &mut state.filter);
-    ui.add_space(2.0);
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let collections_mode = state.mode == Mode::Collections;
+        let has_action = collections_mode || !history.is_empty();
+        let width = ui.available_width() - if has_action { 34.0 } else { 0.0 };
+        ui.allocate_ui(vec2(width, 34.0), |ui| {
+            search_field(ui, &mut state.filter, collections_mode);
+        });
+        if collections_mode {
+            let button = icon_button(ui, Icon::Plus, "New collection or import");
+            Popup::menu(&button).show(|ui| {
+                if menu_item(ui, RichText::new("New collection")) {
+                    actions.push(SidebarAction::NewCollection);
+                }
+                if menu_item(ui, RichText::new("Import Postman collection…")) {
+                    actions.push(SidebarAction::Import);
+                }
+                if menu_item(ui, RichText::new("Import cURL…")) {
+                    actions.push(SidebarAction::ImportCurl);
+                }
+            });
+        } else if has_action && icon_button(ui, Icon::Trash, "Clear history").clicked() {
+            state.confirm_clear_history();
+        }
+    });
+    ui.add_space(3.0);
 
     match state.mode {
         Mode::History => {
@@ -234,7 +234,7 @@ fn paint_drag_ghost(ui: &Ui, name: &str) {
         rect,
         CornerRadius::same(RADIUS_MD),
         p.window,
-        Stroke::new(1.0, ACCENT),
+        Stroke::new(1.0_f32, ACCENT),
         StrokeKind::Inside,
     );
     painter.circle_filled(rect.left_center() + vec2(9.0, 0.0), 3.0, ACCENT);
@@ -242,14 +242,14 @@ fn paint_drag_ghost(ui: &Ui, name: &str) {
 }
 
 /// Search box: magnifier, frameless text field and a clear button while there is text.
-fn search_field(ui: &mut Ui, filter: &mut String) {
+fn search_field(ui: &mut Ui, filter: &mut String, collections: bool) {
     let p = pal(ui);
     let id = Id::new("rustman_sidebar_search");
     let focused = ui.memory(|m| m.has_focus(id));
     let stroke = if focused {
-        Stroke::new(1.0, ACCENT)
+        Stroke::new(1.0_f32, ACCENT)
     } else {
-        Stroke::new(1.0, p.border_strong)
+        Stroke::new(1.0_f32, p.border_strong)
     };
     Frame::new()
         .fill(p.input)
@@ -265,7 +265,11 @@ fn search_field(ui: &mut Ui, filter: &mut String) {
                 ui.add(
                     TextEdit::singleline(filter)
                         .id(id)
-                        .hint_text("Search requests")
+                        .hint_text(if collections {
+                            "Filter requests"
+                        } else {
+                            "Filter history"
+                        })
                         .frame(Frame::new().inner_margin(Margin::symmetric(0, 5)))
                         .desired_width(width),
                 );
@@ -408,7 +412,7 @@ impl TreeCtx<'_> {
             ui.allocate_exact_size(vec2(width, ROW_HEIGHT), self.row_sense(folder.id));
         let painter = ui.painter().with_clip_rect(rect);
         let p = pal(ui);
-        paint_background(ui, &painter, rect, &resp, false);
+        paint_background(ui, &painter, rect, &resp, self.active == Some(folder.id));
         paint_guides(ui, &painter, rect, depth);
         self.drag_and_drop(ui, rect, &resp, folder.id, kind, depth);
 
@@ -423,11 +427,11 @@ impl TreeCtx<'_> {
         paint_icon(&painter, chevron_rect, chevron, p.muted);
 
         let (glyph, glyph_color) = match kind {
-            RowKind::Collection => (Icon::Collection, p.text),
+            RowKind::Collection => (Icon::Collection, p.accent_text),
             _ if expanded => (Icon::FolderOpen, p.muted),
             _ => (Icon::Folder, p.muted),
         };
-        let glyph_rect = Rect::from_center_size(pos2(x + 24.0, mid), Vec2::splat(15.0));
+        let glyph_rect = Rect::from_center_size(pos2(x + 24.0, mid), Vec2::splat(16.0));
         paint_icon(&painter, glyph_rect, glyph, glyph_color);
 
         let name_x = x + FOLDER_NAME_OFFSET;
@@ -444,11 +448,25 @@ impl TreeCtx<'_> {
                 p.text
             };
             let font = if kind == RowKind::Collection {
-                semibold_font(ui, 13.5)
+                semibold_font(ui, 14.0)
             } else {
                 TextStyle::Body.resolve(ui.style())
             };
-            paint_name(ui, &painter, rect, name_x, &folder.name, name_color, font);
+            let mut label = rect;
+            if kind == RowKind::Collection && rect.right() - name_x > 105.0 {
+                let count = match folder.items.len() {
+                    1 => "1 item".to_owned(),
+                    count => format!("{count} items"),
+                };
+                let galley = painter.layout_no_wrap(count, FontId::monospace(11.), p.muted);
+                label.max.x -= galley.size().x + 10.;
+                painter.galley(
+                    pos2(label.right() + 2., mid - galley.size().y / 2.),
+                    galley,
+                    p.muted,
+                );
+            }
+            paint_name(ui, &painter, label, name_x, &folder.name, name_color, font);
         }
 
         if resp.double_clicked() {
@@ -484,14 +502,7 @@ impl TreeCtx<'_> {
 
         let x = rect.left() + LEFT_PAD + depth as f32 * INDENT;
         let mid = rect.center().y;
-        let method = req.request.method;
-        painter.text(
-            pos2(x + 1.0, mid),
-            Align2::LEFT_CENTER,
-            method_short(method),
-            FontId::monospace(10.5),
-            readable(ui, method_color(method)),
-        );
+        paint_method_tag(ui, &painter, pos2(x, mid), req.request.method);
 
         let name_x = x + METHOD_COLUMN;
         let name_rect = Rect::from_min_max(
@@ -503,7 +514,7 @@ impl TreeCtx<'_> {
         } else {
             let name_color = if is_active { p.strong } else { p.text };
             let font = if is_active {
-                semibold_font(ui, 13.5)
+                semibold_font(ui, 14.0)
             } else {
                 TextStyle::Body.resolve(ui.style())
             };
@@ -752,7 +763,12 @@ fn paint_drop_indicator(ui: &Ui, rect: Rect, zone: Zone, indent: f32) {
     match zone {
         Zone::Into => {
             painter.rect_filled(rect, radius, mix(pal(ui).bg, ACCENT, 0.14));
-            painter.rect_stroke(rect, radius, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.5_f32, ACCENT),
+                StrokeKind::Inside,
+            );
         }
         Zone::Before | Zone::After => {
             let y = if zone == Zone::Before {
@@ -760,7 +776,7 @@ fn paint_drop_indicator(ui: &Ui, rect: Rect, zone: Zone, indent: f32) {
             } else {
                 rect.bottom() - 1.0
             };
-            painter.hline(indent..=rect.right() - 4.0, y, Stroke::new(2.0, ACCENT));
+            painter.hline(indent..=rect.right() - 4.0, y, Stroke::new(2.0_f32, ACCENT));
             painter.circle_filled(pos2(indent, y), 3.0, ACCENT);
         }
     }
@@ -783,7 +799,7 @@ fn paint_background(ui: &Ui, painter: &Painter, rect: Rect, resp: &Response, act
 
 /// Thin vertical lines that connect a row to each of its ancestors.
 fn paint_guides(ui: &Ui, painter: &Painter, rect: Rect, depth: usize) {
-    let stroke = Stroke::new(1.0, pal(ui).border);
+    let stroke = Stroke::new(1.0_f32, pal(ui).border);
     for level in 0..depth {
         let x = rect.left() + LEFT_PAD + level as f32 * INDENT + 6.0;
         painter.vline(x, rect.y_range(), stroke);

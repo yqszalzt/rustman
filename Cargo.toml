@@ -10,6 +10,8 @@ rust-version = "1.92"
 license = "MIT"
 
 [workspace.dependencies]
+tempfile = "3"
+zeroize = "1.9"
 egui = "0.34"
 eframe = "0.34"
 serde = { version = "1", features = ["derive"] }
@@ -55,12 +57,14 @@ rustman-response.workspace = true
 rustman-panels.workspace = true
 rustman-cookies.workspace = true
 rustman-curl.workspace = true
+zeroize.workspace = true
 
 # Embeds assets/icon.ico into rustman.exe (build.rs).
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [dev-dependencies]
+tempfile.workspace = true
 # Headless screenshots of the UI (src/app/screenshots.rs).
 egui_kittest = { version = "0.34", features = ["wgpu", "snapshot"] }
 

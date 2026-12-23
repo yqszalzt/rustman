@@ -579,3 +579,28 @@ fn rules_without_variable_are_not_exported() {
     let exported: Value = serde_json::from_str(&export_collection(&col)).expect("export is JSON");
     assert!(exported["item"][0].get("event").is_none());
 }
+
+#[test]
+fn rustman_checks_survive_export_and_reimport_as_an_extension() {
+    use rustman_core::{Check, CheckKind};
+    let mut col = Folder::new_collection("Checks");
+    let mut item = RequestItem::new("Read");
+    item.request.url = "https://example.test/items".into();
+    let checks = vec![
+        Check::new(CheckKind::Status),
+        Check {
+            enabled: false,
+            kind: CheckKind::JsonValue,
+            path: "data[0].name".into(),
+            expected: "Иван".into(),
+        },
+    ];
+    item.request.checks = checks.clone();
+    col.items.push(Node::Request(item));
+    let json = export_collection(&col);
+    let back = import_collection(&json).unwrap();
+    let Node::Request(item) = &back.items[0] else {
+        panic!("missing request")
+    };
+    assert_eq!(item.request.checks, checks);
+}
