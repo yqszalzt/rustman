@@ -281,7 +281,7 @@ impl App {
             Frame::new()
                 .fill(p.input)
                 .stroke(Stroke::new(
-                    1.,
+                    1.0_f32,
                     if focused {
                         kit::ACCENT
                     } else {
